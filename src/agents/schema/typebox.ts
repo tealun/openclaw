@@ -1,33 +1,29 @@
-import { Type } from "@sinclair/typebox";
+import { Type, type TOptional, type TString } from "typebox";
 import {
   CHANNEL_TARGET_DESCRIPTION,
   CHANNEL_TARGETS_DESCRIPTION,
 } from "../../infra/outbound/channel-target.js";
+export { optionalStringEnum, stringEnum } from "./string-enum.js";
 
-type StringEnumOptions<T extends readonly string[]> = {
-  description?: string;
-  title?: string;
-  default?: T[number];
-};
-
-// NOTE: Avoid Type.Union([Type.Literal(...)]) which compiles to anyOf.
-// Some providers reject anyOf in tool schemas; a flat string enum is safer.
-export function stringEnum<T extends readonly string[]>(
-  values: T,
-  options: StringEnumOptions<T> = {},
-) {
-  return Type.Unsafe<T[number]>({
-    type: "string",
-    enum: [...values],
-    ...options,
-  });
+export function requesterProfileSchema(options: { defaultToTurnOwner?: boolean } = {}) {
+  return Type.Optional(
+    Type.String({
+      description: options.defaultToTurnOwner
+        ? "An admitted participant's requester_profile.id. Omit to use the turn's original requester; selection does not establish human intent or approval."
+        : "The person's requester_profile.id, required when several people have steered this turn.",
+    }),
+  );
 }
 
-export function optionalStringEnum<T extends readonly string[]>(
-  values: T,
-  options: StringEnumOptions<T> = {},
-) {
-  return Type.Optional(stringEnum(values, options));
+export function executionTitleSchema(options: { required: true }): TString;
+export function executionTitleSchema(options?: { required?: false }): TOptional<TString>;
+export function executionTitleSchema(options: { required?: boolean } = {}) {
+  const schema = Type.String({
+    maxLength: 120,
+    description: "Every call: short purpose; never claim success. No secrets.",
+    ...(options.required ? { minLength: 1, pattern: "\\S" } : {}),
+  });
+  return options.required ? schema : Type.Optional(schema);
 }
 
 export function channelTargetSchema(options?: { description?: string }) {
@@ -40,4 +36,34 @@ export function channelTargetsSchema(options?: { description?: string }) {
   return Type.Array(
     channelTargetSchema({ description: options?.description ?? CHANNEL_TARGETS_DESCRIPTION }),
   );
+}
+
+type IntegerSchemaOptions = {
+  description?: string;
+  maximum?: number;
+};
+
+type NumberSchemaOptions = {
+  description?: string;
+  deprecated?: boolean;
+  minimum?: number;
+  maximum?: number;
+  exclusiveMinimum?: number;
+  exclusiveMaximum?: number;
+};
+
+export function optionalFiniteNumberSchema(options: NumberSchemaOptions = {}) {
+  return Type.Optional(Type.Number(options));
+}
+
+function optionalIntegerSchema(minimum: number, options: IntegerSchemaOptions) {
+  return Type.Optional(Type.Integer({ minimum, ...options }));
+}
+
+export function optionalPositiveIntegerSchema(options: IntegerSchemaOptions = {}) {
+  return optionalIntegerSchema(1, options);
+}
+
+export function optionalNonNegativeIntegerSchema(options: IntegerSchemaOptions = {}) {
+  return optionalIntegerSchema(0, options);
 }

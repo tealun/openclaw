@@ -1,35 +1,68 @@
 import { spawnSync } from "node:child_process";
 import os from "node:os";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 
-export type OsSummary = {
+type OsSummary = {
   platform: NodeJS.Platform;
   arch: string;
   release: string;
   label: string;
 };
 
-function safeTrim(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
+type OsFacts = Omit<OsSummary, "label"> & {
+  productVersion?: string;
+  runtimeLabel?: string;
+  summary?: OsSummary;
+};
+let cachedOsFacts: OsFacts | undefined;
+
+function resolveOsFacts(): OsFacts {
+  return (cachedOsFacts ??= {
+    platform: os.platform(),
+    release: os.release(),
+    arch: os.arch(),
+  });
 }
 
-function macosVersion(): string {
-  const res = spawnSync("sw_vers", ["-productVersion"], { encoding: "utf-8" });
-  const out = safeTrim(res.stdout);
+export const DARWIN_SYSTEM_PROBE_TIMEOUT_MS = 5_000;
+
+function readDarwinProductVersion(facts: OsFacts): string {
+  if (facts.productVersion !== undefined) {
+    return facts.productVersion;
+  }
+  const res = spawnSync("sw_vers", ["-productVersion"], {
+    encoding: "utf-8",
+    timeout: DARWIN_SYSTEM_PROBE_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
+  const out = normalizeOptionalString(res.stdout) ?? "";
+  if (out) {
+    facts.productVersion = out;
+  }
   return out || os.release();
 }
 
+export function resolveDarwinProductVersion(): string {
+  return readDarwinProductVersion(resolveOsFacts());
+}
+
+export function resolveRuntimeOsLabel(): string {
+  const facts = resolveOsFacts();
+  return (facts.runtimeLabel ??=
+    facts.platform === "darwin"
+      ? `macOS ${readDarwinProductVersion(facts)}`
+      : `${os.type()} ${facts.release}`);
+}
+
 export function resolveOsSummary(): OsSummary {
-  const platform = os.platform();
-  const release = os.release();
-  const arch = os.arch();
-  const label = (() => {
-    if (platform === "darwin") {
-      return `macos ${macosVersion()} (${arch})`;
-    }
-    if (platform === "win32") {
-      return `windows ${release} (${arch})`;
-    }
-    return `${platform} ${release} (${arch})`;
-  })();
-  return { platform, arch, release, label };
+  const facts = resolveOsFacts();
+  if (!facts.summary) {
+    const { platform, arch, release } = facts;
+    const label =
+      platform === "darwin"
+        ? `macos ${readDarwinProductVersion(facts)}`
+        : `${platform === "win32" ? "windows" : platform} ${release}`;
+    facts.summary = { platform, arch, release, label: `${label} (${arch})` };
+  }
+  return facts.summary;
 }

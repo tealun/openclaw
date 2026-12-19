@@ -1,33 +1,57 @@
-/**
- * FileConsentCard utilities for MS Teams large file uploads (>4MB) in personal chats.
- *
- * Teams requires user consent before the bot can upload large files. This module provides
- * utilities for:
- * - Building FileConsentCard attachments (to request upload permission)
- * - Building FileInfoCard attachments (to confirm upload completion)
- * - Parsing fileConsent/invoke activities
- */
+import { lookup } from "node:dns/promises";
+import { isPrivateIpAddress } from "openclaw/plugin-sdk/ssrf-policy";
+import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { fetchWithTimeout } from "openclaw/plugin-sdk/text-utility-runtime";
+import { GRAPH_HOSTS, SHAREPOINT_HOSTS } from "./microsoft-hosts.js";
+import { resolveMSTeamsSharePointUploadTimeoutMs } from "./request-timeout.js";
+import { buildUserAgent } from "./user-agent.js";
 
-export interface FileConsentCardParams {
+const CONSENT_UPLOAD_HOST_ALLOWLIST = [
+  ...SHAREPOINT_HOSTS,
+  "storage.live.com",
+  "onedrive.com",
+  "1drv.ms",
+  ...GRAPH_HOSTS,
+] as const;
+
+async function validateConsentUploadUrl(url: string): Promise<void> {
+  const parsed = URL.parse(url);
+  if (!parsed) {
+    throw new Error("Consent upload URL is not a valid URL");
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Consent upload URL must use HTTPS, got ${parsed.protocol}`);
+  }
+
+  const hostname = normalizeLowercaseStringOrEmpty(parsed.hostname);
+  const hostAllowed = CONSENT_UPLOAD_HOST_ALLOWLIST.some(
+    (entry) => hostname === entry || hostname.endsWith(`.${entry}`),
+  );
+  if (!hostAllowed) {
+    throw new Error(`Consent upload URL hostname "${hostname}" is not in the allowed domains`);
+  }
+
+  let resolved: { address: string }[];
+  try {
+    resolved = await lookup(hostname, { all: true });
+  } catch {
+    throw new Error(`Failed to resolve consent upload URL hostname "${hostname}"`);
+  }
+
+  for (const entry of resolved) {
+    if (isPrivateIpAddress(entry.address)) {
+      throw new Error(`Consent upload URL resolves to a private/reserved IP (${entry.address})`);
+    }
+  }
+}
+
+export function buildFileConsentCard(params: {
   filename: string;
   description?: string;
   sizeInBytes: number;
-  /** Custom context data to include in the card (passed back in the invoke) */
   context?: Record<string, unknown>;
-}
-
-export interface FileInfoCardParams {
-  filename: string;
-  contentUrl: string;
-  uniqueId: string;
-  fileType: string;
-}
-
-/**
- * Build a FileConsentCard attachment for requesting upload permission.
- * Use this for files >= 4MB in personal (1:1) chats.
- */
-export function buildFileConsentCard(params: FileConsentCardParams) {
+}) {
   return {
     contentType: "application/vnd.microsoft.teams.card.file.consent",
     name: params.filename,
@@ -40,11 +64,12 @@ export function buildFileConsentCard(params: FileConsentCardParams) {
   };
 }
 
-/**
- * Build a FileInfoCard attachment for confirming upload completion.
- * Send this after successfully uploading the file to the consent URL.
- */
-export function buildFileInfoCard(params: FileInfoCardParams) {
+export function buildFileInfoCard(params: {
+  filename: string;
+  contentUrl: string;
+  uniqueId: string;
+  fileType: string;
+}) {
   return {
     contentType: "application/vnd.microsoft.teams.card.file.info",
     contentUrl: params.contentUrl,
@@ -56,7 +81,7 @@ export function buildFileInfoCard(params: FileInfoCardParams) {
   };
 }
 
-export interface FileConsentUploadInfo {
+interface FileConsentUploadInfo {
   name: string;
   uploadUrl: string;
   contentUrl: string;
@@ -64,20 +89,11 @@ export interface FileConsentUploadInfo {
   fileType: string;
 }
 
-export interface FileConsentResponse {
+export function parseFileConsentInvoke(activity: { name?: string; value?: unknown }): {
   action: "accept" | "decline";
   uploadInfo?: FileConsentUploadInfo;
   context?: Record<string, unknown>;
-}
-
-/**
- * Parse a fileConsent/invoke activity.
- * Returns null if the activity is not a file consent invoke.
- */
-export function parseFileConsentInvoke(activity: {
-  name?: string;
-  value?: unknown;
-}): FileConsentResponse | null {
+} | null {
   if (activity.name !== "fileConsent/invoke") {
     return null;
   }
@@ -100,26 +116,28 @@ export function parseFileConsentInvoke(activity: {
   };
 }
 
-/**
- * Upload a file to the consent URL provided by Teams.
- * The URL is provided in the fileConsent/invoke response after user accepts.
- */
 export async function uploadToConsentUrl(params: {
   url: string;
   buffer: Buffer;
   contentType?: string;
-  fetchFn?: typeof fetch;
 }): Promise<void> {
-  const fetchFn = params.fetchFn ?? fetch;
-  const res = await fetchFn(params.url, {
-    method: "PUT",
-    headers: {
-      "Content-Type": params.contentType ?? "application/octet-stream",
-      "Content-Range": `bytes 0-${params.buffer.length - 1}/${params.buffer.length}`,
-    },
-    body: new Uint8Array(params.buffer),
-  });
+  await validateConsentUploadUrl(params.url);
 
+  const res = await fetchWithTimeout(
+    params.url,
+    {
+      method: "PUT",
+      headers: {
+        "User-Agent": buildUserAgent(),
+        "Content-Type": params.contentType ?? "application/octet-stream",
+        "Content-Range": `bytes 0-${params.buffer.length - 1}/${params.buffer.length}`,
+      },
+      body: Uint8Array.from(params.buffer),
+    },
+    resolveMSTeamsSharePointUploadTimeoutMs(params.buffer.length),
+  );
+
+  await res.body?.cancel().catch(() => undefined);
   if (!res.ok) {
     throw new Error(`File upload to consent URL failed: ${res.status} ${res.statusText}`);
   }

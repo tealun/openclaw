@@ -1,6 +1,10 @@
 import type { OpenClawConfig } from "../config/types.js";
+import type { CommandArgValues } from "./commands-args.types.js";
+import type { ThinkingCatalogEntry } from "./thinking.shared.js";
 
-export type CommandScope = "text" | "native" | "both";
+export type { CommandArgValues, CommandArgs } from "./commands-args.types.js";
+
+export type CommandTier = "essential" | "standard" | "power";
 
 export type CommandCategory =
   | "session"
@@ -11,40 +15,32 @@ export type CommandCategory =
   | "tools"
   | "docks";
 
-export type CommandArgType = "string" | "number" | "boolean";
-
 export type CommandArgChoiceContext = {
   cfg?: OpenClawConfig;
+  fastAutoOnSeconds?: number;
   provider?: string;
   model?: string;
+  agentRuntime?: string;
+  catalog?: ThinkingCatalogEntry[];
   command: ChatCommandDefinition;
   arg: CommandArgDefinition;
 };
 
 export type CommandArgChoice = string | { value: string; label: string };
 
-export type CommandArgChoicesProvider = (context: CommandArgChoiceContext) => CommandArgChoice[];
-
 export type CommandArgDefinition = {
   name: string;
   description: string;
-  type: CommandArgType;
+  type: "string" | "number" | "boolean";
   required?: boolean;
-  choices?: CommandArgChoice[] | CommandArgChoicesProvider;
+  choices?: CommandArgChoice[] | ((context: CommandArgChoiceContext) => CommandArgChoice[]);
+  preferAutocomplete?: boolean;
   captureRemaining?: boolean;
 };
 
-export type CommandArgMenuSpec = {
+type CommandArgMenuSpec = {
   arg: string;
   title?: string;
-};
-
-export type CommandArgValue = string | number | boolean | bigint;
-export type CommandArgValues = Record<string, CommandArgValue>;
-
-export type CommandArgs = {
-  raw?: string;
-  values?: CommandArgValues;
 };
 
 export type CommandArgsParsing = "none" | "positional";
@@ -52,31 +48,36 @@ export type CommandArgsParsing = "none" | "positional";
 export type ChatCommandDefinition = {
   key: string;
   nativeName?: string;
+  nativeAliases?: string[];
+  nativeProviders?: string[];
   description: string;
+  descriptionLocalizations?: Record<string, string>;
   textAliases: string[];
   acceptsArgs?: boolean;
   args?: CommandArgDefinition[];
   argsParsing?: CommandArgsParsing;
   formatArgs?: (values: CommandArgValues) => string | undefined;
   argsMenu?: CommandArgMenuSpec | "auto";
-  scope: CommandScope;
+  scope: "text" | "native" | "both";
   category?: CommandCategory;
+  tier?: CommandTier;
+  activeRunSafe?: true | ((args: string) => boolean);
+  modelIndependent?: "always" | "no-args" | "directive" | ((args: string) => boolean);
 };
 
 export type NativeCommandSpec = {
   name: string;
   description: string;
+  descriptionLocalizations?: Record<string, string>;
   acceptsArgs: boolean;
   args?: CommandArgDefinition[];
+  isAlias?: boolean;
 };
 
 export type CommandNormalizeOptions = {
   botUsername?: string;
-};
-
-export type CommandDetection = {
-  exact: Set<string>;
-  regex: RegExp;
+  preserveArguments?: boolean;
+  targetedCommandMode?: "pre-identity";
 };
 
 export type ShouldHandleTextCommandsParams = {

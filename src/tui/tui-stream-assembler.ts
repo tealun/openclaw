@@ -5,6 +5,8 @@ import {
   resolveFinalAssistantText,
 } from "./tui-formatters.js";
 
+const MAX_TRACKED_STREAM_RUNS = 200;
+
 type RunStreamState = {
   thinkingText: string;
   contentText: string;
@@ -12,19 +14,16 @@ type RunStreamState = {
 };
 
 export class TuiStreamAssembler {
-  private runs = new Map<string, RunStreamState>();
+  private readonly runs = new Map<string, RunStreamState>();
 
-  private getOrCreateRun(runId: string): RunStreamState {
-    let state = this.runs.get(runId);
-    if (!state) {
-      state = {
-        thinkingText: "",
-        contentText: "",
-        displayText: "",
-      };
-      this.runs.set(runId, state);
-    }
-    return state;
+  constructor(private readonly isProtectedRun?: (runId: string) => boolean) {}
+
+  private createRunState(): RunStreamState {
+    return {
+      thinkingText: "",
+      contentText: "",
+      displayText: "",
+    };
   }
 
   private updateRunState(state: RunStreamState, message: unknown, showThinking: boolean) {
@@ -38,17 +37,28 @@ export class TuiStreamAssembler {
       state.contentText = contentText;
     }
 
-    const displayText = composeThinkingAndContent({
+    state.displayText = composeThinkingAndContent({
       thinkingText: state.thinkingText,
       contentText: state.contentText,
       showThinking,
     });
-
-    state.displayText = displayText;
   }
 
   ingestDelta(runId: string, message: unknown, showThinking: boolean): string | null {
-    const state = this.getOrCreateRun(runId);
+    const existing = this.runs.get(runId);
+    const state = existing ?? this.createRunState();
+    this.runs.delete(runId);
+    this.runs.set(runId, state);
+    if (!existing && this.runs.size > MAX_TRACKED_STREAM_RUNS) {
+      for (const trackedRunId of this.runs.keys()) {
+        if (this.runs.size <= MAX_TRACKED_STREAM_RUNS) {
+          break;
+        }
+        if (!this.isProtectedRun?.(trackedRunId)) {
+          this.runs.delete(trackedRunId);
+        }
+      }
+    }
     const previousDisplayText = state.displayText;
     this.updateRunState(state, message, showThinking);
 
@@ -59,20 +69,34 @@ export class TuiStreamAssembler {
     return state.displayText;
   }
 
-  finalize(runId: string, message: unknown, showThinking: boolean): string {
-    const state = this.getOrCreateRun(runId);
+  hasDisplayText(runId: string): boolean {
+    return Boolean(this.runs.get(runId)?.displayText);
+  }
+
+  finalize(runId: string, message: unknown, showThinking: boolean, errorMessage?: string): string {
+    const state = this.runs.get(runId) ?? this.createRunState();
     this.updateRunState(state, message, showThinking);
-    const finalComposed = state.displayText;
-    const finalText = resolveFinalAssistantText({
-      finalText: finalComposed,
-      streamedText: state.displayText,
+    const responseText = resolveFinalAssistantText({
+      finalText: state.contentText,
+      errorMessage,
+      message,
+    });
+    const omitEmptyPlaceholder = responseText === "(no output)" && Boolean(state.thinkingText);
+    const finalText = composeThinkingAndContent({
+      thinkingText: state.thinkingText,
+      contentText: omitEmptyPlaceholder ? "" : responseText,
+      showThinking,
     });
 
     this.runs.delete(runId);
-    return finalText;
+    return finalText || "(no output)";
   }
 
   drop(runId: string) {
     this.runs.delete(runId);
+  }
+
+  clear() {
+    this.runs.clear();
   }
 }

@@ -1,31 +1,13 @@
-export type SkillConfig = {
-  enabled?: boolean;
-  apiKey?: string;
-  env?: Record<string, string>;
-  config?: Record<string, unknown>;
+import type { z } from "zod";
+import type { SecretInput } from "./types.secrets.js";
+import type { OpenClawSchemaShape } from "./zod-schema.root-shape.js";
+
+type SkillsSchemaInput = NonNullable<z.input<typeof OpenClawSchemaShape.skills>>;
+
+export type SkillConfig = Omit<NonNullable<SkillsSchemaInput["entries"]>[string], "apiKey"> & {
+  apiKey?: SecretInput;
 };
 
-export type SkillsLoadConfig = {
-  /**
-   * Additional skill folders to scan (lowest precedence).
-   * Each directory should contain skill subfolders with `SKILL.md`.
-   */
-  extraDirs?: string[];
-  /** Watch skill folders for changes and refresh the skills snapshot. */
-  watch?: boolean;
-  /** Debounce for the skills watcher (ms). */
-  watchDebounceMs?: number;
-};
-
-export type SkillsInstallConfig = {
-  preferBrew?: boolean;
-  nodeManager?: "npm" | "pnpm" | "yarn" | "bun";
-};
-
-export type SkillsConfig = {
-  /** Optional bundled-skill allowlist (only affects bundled skills). */
-  allowBundled?: string[];
-  load?: SkillsLoadConfig;
-  install?: SkillsInstallConfig;
+export type SkillsConfig = Omit<SkillsSchemaInput, "entries"> & {
   entries?: Record<string, SkillConfig>;
 };

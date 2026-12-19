@@ -1,160 +1,251 @@
-import type { AgentTool } from "@mariozechner/pi-agent-core";
+import {
+  splitSystemPromptCacheBoundary,
+  SYSTEM_PROMPT_CACHE_BOUNDARY,
+} from "@openclaw/ai/internal/shared";
+import { getPublishedRuntimeToolInputSchema } from "@openclaw/ai/internal/tool-schema";
+import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
 import type { SessionSystemPromptReport } from "../config/sessions/types.js";
-import type { EmbeddedContextFile } from "./pi-embedded-helpers.js";
-import type { WorkspaceBootstrapFile } from "./workspace.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
+import { classifyAgentToolSource } from "../plugins/tool-metadata.js";
+import { indexFirstByKey } from "../shared/dedupe-by-key.js";
+import type { BootstrapInjectionStat } from "./bootstrap-budget.types.js";
+import type { PreparedModelProfile } from "./model-profile.types.js";
+import { buildModelProfileReport } from "./system-prompt-profile-report.js";
+import { compactCatalogForSkillRead } from "./system-prompt-skills.js";
+import type { ToolSearchCatalogEntry } from "./tool-search-types.js";
+type PromptReportTool = { name: string; parameters: unknown; description?: string; label?: string };
 
-function extractBetween(
-  input: string,
-  startMarker: string,
-  endMarker: string,
-): { text: string; found: boolean } {
-  const start = input.indexOf(startMarker);
-  if (start === -1) {
-    return { text: "", found: false };
-  }
-  const end = input.indexOf(endMarker, start + startMarker.length);
-  if (end === -1) {
-    return { text: input.slice(start), found: true };
-  }
-  return { text: input.slice(start, end), found: true };
-}
+type ToolReportEntry = SessionSystemPromptReport["tools"]["entries"][number];
+
+const toolSummaryHashCache = new Map<string, string>();
+const MAX_TOOL_SUMMARY_HASHES = 512;
+const MAX_CACHED_TOOL_SUMMARY_CHARS = 4_096;
+const toolSchemaStatsCache = new WeakMap<
+  object,
+  Pick<ToolReportEntry, "propertiesCount" | "schemaChars" | "schemaHash">
+>();
 
 function parseSkillBlocks(skillsPrompt: string): Array<{ name: string; blockChars: number }> {
-  const prompt = skillsPrompt.trim();
-  if (!prompt) {
-    return [];
-  }
-  const blocks = Array.from(prompt.matchAll(/<skill>[\s\S]*?<\/skill>/gi)).map(
-    (match) => match[0] ?? "",
+  const compactEntries = Array.from(
+    skillsPrompt.matchAll(/^- ("(?:[^"\\\n]|\\.)*").*$/gmu),
+    ([line, quoted = '""']) => {
+      const name = String(JSON.parse(quoted)) || "(unknown)";
+      return { name: ` ${name}`.slice(1), blockChars: line.length };
+    },
   );
-  return blocks
-    .map((block) => {
-      const name = block.match(/<name>\s*([^<]+?)\s*<\/name>/i)?.[1]?.trim() || "(unknown)";
-      return { name, blockChars: block.length };
-    })
-    .filter((b) => b.blockChars > 0);
-}
-
-function buildInjectedWorkspaceFiles(params: {
-  bootstrapFiles: WorkspaceBootstrapFile[];
-  injectedFiles: EmbeddedContextFile[];
-  bootstrapMaxChars: number;
-}): SessionSystemPromptReport["injectedWorkspaceFiles"] {
-  const injectedByName = new Map(params.injectedFiles.map((f) => [f.path, f.content]));
-  return params.bootstrapFiles.map((file) => {
-    const rawChars = file.missing ? 0 : (file.content ?? "").trimEnd().length;
-    const injected = injectedByName.get(file.name);
-    const injectedChars = injected ? injected.length : 0;
-    const truncated = !file.missing && rawChars > params.bootstrapMaxChars;
-    return {
-      name: file.name,
-      path: file.path,
-      missing: file.missing,
-      rawChars,
-      injectedChars,
-      truncated,
-    };
+  if (compactEntries.length > 0) {
+    return compactEntries;
+  }
+  return Array.from(skillsPrompt.matchAll(/<skill>[\s\S]*?<\/skill>/gi), (match) => {
+    const block = match[0];
+    const nameStart = block.search(/<name>\s*[^<]+?\s*<\/name>/i);
+    const name =
+      nameStart < 0
+        ? "(unknown)"
+        : block.slice(nameStart + 6, block.indexOf("<", nameStart + 6)).trim() || "(unknown)";
+    return { name: ` ${name}`.slice(1), blockChars: block.length };
   });
 }
 
-function buildToolsEntries(tools: AgentTool[]): SessionSystemPromptReport["tools"]["entries"] {
+function buildToolSchemaStats(
+  parameters: unknown,
+): Pick<ToolReportEntry, "propertiesCount" | "schemaChars" | "schemaHash"> {
+  if (!parameters || typeof parameters !== "object") {
+    return { schemaChars: 0, schemaHash: sha256Hex(""), propertiesCount: null };
+  }
+  const cached = toolSchemaStatsCache.get(parameters);
+  if (cached) {
+    return cached;
+  }
+  let schemaJson;
+  try {
+    schemaJson = JSON.stringify(parameters);
+  } catch {
+    schemaJson = "";
+  }
+  const properties = (parameters as Record<string, unknown>).properties;
+  const stats = {
+    schemaChars: schemaJson.length,
+    schemaHash: sha256Hex(schemaJson),
+    propertiesCount:
+      properties && typeof properties === "object" ? Object.keys(properties).length : null,
+  };
+  toolSchemaStatsCache.set(parameters, stats);
+  return stats;
+}
+
+function resolveSummaryHash(summary: string): string {
+  if (summary.length > MAX_CACHED_TOOL_SUMMARY_CHARS) {
+    return sha256Hex(summary);
+  }
+  const cached = toolSummaryHashCache.get(summary);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const hash = sha256Hex(summary);
+  toolSummaryHashCache.set(summary, hash);
+  pruneMapToMaxSize(toolSummaryHashCache, MAX_TOOL_SUMMARY_HASHES);
+  return hash;
+}
+
+function buildToolsEntries(
+  tools: PromptReportTool[],
+  catalogEntries?: readonly ToolSearchCatalogEntry[],
+): SessionSystemPromptReport["tools"]["entries"] {
+  const visibleEntries = catalogEntries
+    ? indexFirstByKey(
+        catalogEntries.filter((entry) => entry.directVisible),
+        (entry) => entry.name,
+      )
+    : undefined;
   return tools.map((tool) => {
     const name = tool.name;
     const summary = tool.description?.trim() || tool.label?.trim() || "";
     const summaryChars = summary.length;
-    const schemaChars = (() => {
-      if (!tool.parameters || typeof tool.parameters !== "object") {
-        return 0;
-      }
-      try {
-        return JSON.stringify(tool.parameters).length;
-      } catch {
-        return 0;
-      }
-    })();
-    const propertiesCount = (() => {
-      const schema =
-        tool.parameters && typeof tool.parameters === "object"
-          ? (tool.parameters as Record<string, unknown>)
-          : null;
-      const props = schema && typeof schema.properties === "object" ? schema.properties : null;
-      if (!props || typeof props !== "object") {
-        return null;
-      }
-      return Object.keys(props as Record<string, unknown>).length;
-    })();
-    return { name, summaryChars, schemaChars, propertiesCount };
+    const schemaStats = buildToolSchemaStats(tool.parameters);
+    const catalogEntry = visibleEntries?.get(name);
+    const provenance = catalogEntry ?? classifyAgentToolSource(tool);
+    return {
+      name,
+      summaryChars,
+      summaryHash: resolveSummaryHash(summary),
+      ...schemaStats,
+      source: provenance.source,
+      sourceName: provenance.sourceName,
+      serverName: provenance.mcp?.serverName,
+    };
   });
 }
 
-function extractToolListText(systemPrompt: string): string {
-  const markerA = "Tool names are case-sensitive. Call tools exactly as listed.\n";
-  const markerB =
-    "\nTOOLS.md does not control tool availability; it is user guidance for how to use external tools.";
-  const extracted = extractBetween(systemPrompt, markerA, markerB);
-  if (!extracted.found) {
+function buildDeferredToolsReport(
+  catalogEntries: readonly ToolSearchCatalogEntry[],
+): NonNullable<SessionSystemPromptReport["tools"]["deferred"]> {
+  const entries = catalogEntries
+    .filter((entry) => !entry.directVisible)
+    .map((entry) => {
+      const published = getPublishedRuntimeToolInputSchema(entry.parameters);
+      const schemaChars =
+        published?.json.length ??
+        (entry.source === "openclaw" ? buildToolSchemaStats(entry.parameters).schemaChars : null);
+      return {
+        name: entry.name,
+        source: entry.source,
+        sourceName: entry.sourceName,
+        serverName: entry.mcp?.serverName,
+        schemaChars,
+      };
+    });
+  return {
+    entries,
+    schemaChars: entries.reduce((sum, entry) => sum + (entry.schemaChars ?? 0), 0),
+  };
+}
+
+function measureRenderedProjectContextChars(systemPrompt: string): number {
+  const startMarker = "\n# Project Context\n";
+  const start = systemPrompt.indexOf(startMarker);
+  if (start === -1) {
+    return 0;
+  }
+  const end = systemPrompt.indexOf(SYSTEM_PROMPT_CACHE_BOUNDARY, start + startMarker.length);
+  return (end === -1 ? systemPrompt.length : end) - start;
+}
+
+function resolveRenderedSkillsPrompt(systemPrompt: string, skillsPrompt: string): string {
+  const input = skillsPrompt.trim();
+  if (!input) {
     return "";
   }
-  return extracted.text.replace(markerA, "").trim();
+  const prompt = splitSystemPromptCacheBoundary(systemPrompt)?.dynamicSuffix ?? systemPrompt;
+  for (const catalog of new Set([
+    input,
+    compactCatalogForSkillRead(input, false),
+    compactCatalogForSkillRead(input, true),
+  ])) {
+    for (const heading of prompt.matchAll(/(?:^|\n)## Skills\n/g)) {
+      const sectionStart = heading.index + heading[0].length;
+      const catalogStart = prompt.indexOf(catalog, sectionStart);
+      const nextSection = prompt.indexOf("\n#", sectionStart);
+      if (catalogStart >= 0 && (nextSection < 0 || catalogStart < nextSection)) {
+        return catalog;
+      }
+    }
+  }
+  return "";
+}
+
+export function measureSystemPromptText(
+  systemPrompt: string,
+  skillsPrompt: string,
+): Pick<SessionSystemPromptReport, "systemPrompt" | "skills"> {
+  const systemPromptChars = systemPrompt.length;
+  const projectContextChars = measureRenderedProjectContextChars(systemPrompt);
+  const renderedSkills = resolveRenderedSkillsPrompt(systemPrompt, skillsPrompt);
+  return {
+    systemPrompt: {
+      chars: systemPromptChars,
+      hash: sha256Hex(systemPrompt),
+      projectContextChars,
+      nonProjectContextChars: Math.max(0, systemPromptChars - projectContextChars),
+    },
+    skills: {
+      promptChars: renderedSkills.length,
+      hash: sha256Hex(renderedSkills),
+      entries: parseSkillBlocks(renderedSkills),
+    },
+  };
 }
 
 export function buildSystemPromptReport(params: {
   source: SessionSystemPromptReport["source"];
   generatedAt: number;
+  modelProfile?: PreparedModelProfile;
   sessionId?: string;
   sessionKey?: string;
   provider?: string;
   model?: string;
   workspaceDir?: string;
   bootstrapMaxChars: number;
+  bootstrapTotalMaxChars?: number;
+  bootstrapTruncation?: SessionSystemPromptReport["bootstrapTruncation"];
   sandbox?: SessionSystemPromptReport["sandbox"];
   systemPrompt: string;
-  bootstrapFiles: WorkspaceBootstrapFile[];
-  injectedFiles: EmbeddedContextFile[];
+  injectedWorkspaceFiles: BootstrapInjectionStat[];
   skillsPrompt: string;
-  tools: AgentTool[];
+  tools: PromptReportTool[];
+  catalogEntries?: readonly ToolSearchCatalogEntry[];
+  currentTurn?: SessionSystemPromptReport["currentTurn"];
 }): SessionSystemPromptReport {
-  const systemPrompt = params.systemPrompt.trim();
-  const projectContext = extractBetween(
-    systemPrompt,
-    "\n# Project Context\n",
-    "\n## Silent Replies\n",
-  );
-  const projectContextChars = projectContext.text.length;
-  const toolListText = extractToolListText(systemPrompt);
-  const toolListChars = toolListText.length;
-  const toolsEntries = buildToolsEntries(params.tools);
+  const measured = measureSystemPromptText(params.systemPrompt, params.skillsPrompt);
+  const toolsEntries = buildToolsEntries(params.tools, params.catalogEntries);
   const toolsSchemaChars = toolsEntries.reduce((sum, t) => sum + (t.schemaChars ?? 0), 0);
-  const skillsEntries = parseSkillBlocks(params.skillsPrompt);
 
   return {
     source: params.source,
     generatedAt: params.generatedAt,
+    ...(params.source === "run" && params.modelProfile
+      ? { modelProfile: buildModelProfileReport(params.modelProfile) }
+      : {}),
     sessionId: params.sessionId,
     sessionKey: params.sessionKey,
     provider: params.provider,
     model: params.model,
     workspaceDir: params.workspaceDir,
     bootstrapMaxChars: params.bootstrapMaxChars,
+    bootstrapTotalMaxChars: params.bootstrapTotalMaxChars,
+    ...(params.bootstrapTruncation ? { bootstrapTruncation: params.bootstrapTruncation } : {}),
     sandbox: params.sandbox,
-    systemPrompt: {
-      chars: systemPrompt.length,
-      projectContextChars,
-      nonProjectContextChars: Math.max(0, systemPrompt.length - projectContextChars),
-    },
-    injectedWorkspaceFiles: buildInjectedWorkspaceFiles({
-      bootstrapFiles: params.bootstrapFiles,
-      injectedFiles: params.injectedFiles,
-      bootstrapMaxChars: params.bootstrapMaxChars,
-    }),
-    skills: {
-      promptChars: params.skillsPrompt.length,
-      entries: skillsEntries,
-    },
+    systemPrompt: measured.systemPrompt,
+    ...(params.currentTurn ? { currentTurn: params.currentTurn } : {}),
+    injectedWorkspaceFiles: params.injectedWorkspaceFiles,
+    skills: measured.skills,
     tools: {
-      listChars: toolListChars,
+      listChars: 0,
       schemaChars: toolsSchemaChars,
       entries: toolsEntries,
+      ...(params.catalogEntries
+        ? { deferred: buildDeferredToolsReport(params.catalogEntries) }
+        : {}),
     },
   };
 }

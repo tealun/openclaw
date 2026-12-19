@@ -1,315 +1,238 @@
 import crypto from "node:crypto";
-import type { OpenClawConfig } from "../../config/config.js";
-import { resolveUserTimezone } from "../../agents/date-time.js";
-import { buildWorkspaceSkillSnapshot } from "../../agents/skills.js";
-import { ensureSkillsWatcher, getSkillsSnapshotVersion } from "../../agents/skills/refresh.js";
-import { type SessionEntry, updateSessionStore } from "../../config/sessions.js";
-import { buildChannelSummary } from "../../infra/channel-summary.js";
-import { getRemoteSkillEligibility } from "../../infra/skills-remote.js";
-import { drainSystemEventEntries } from "../../infra/system-events.js";
+import {
+  type ExecPolicyOverrides,
+  prepareExecDefaults,
+  resolveNodeExecEligibility,
+  resolvePreparedExecDefaultsAsync,
+} from "../../agents/exec-defaults.js";
+import { withSandboxRuntimeStatusInWorker } from "../../agents/sandbox/runtime-status.js";
+import type { SessionEntry } from "../../config/sessions.js";
+import { applySessionEntryOperation } from "../../config/sessions/session-accessor.sqlite-entry.js";
+import type { projectCompactionAccountingPatch } from "../../config/sessions/session-entry-projection.js";
+import type { SessionEntryCohortReader } from "../../config/sessions/session-entry-read-runtime.types.js";
+import {
+  sessionEntryCommitGuardOptions,
+  type SessionSourceAssertion,
+} from "../../config/sessions/session-source-authority.js";
+import { captureSessionTranscriptStorageEnvironment } from "../../config/sessions/transcript-target-binding.js";
+import type { InternalSessionEntry } from "../../config/sessions/types.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { loadExecApprovalsReadOnlyAsync } from "../../infra/exec-approvals-store.js";
+import { resolveSessionSkillExecutionWorkspace } from "../../skills/loading/workspace-skill-roots.js";
+import { getRemoteSkillEligibility } from "../../skills/runtime/remote.js";
+import { resolveReusableWorkspaceSkillSnapshot } from "../../skills/runtime/session-snapshot.js";
+import { publishReplySessionEntry, type ReplySessionEntryHandle } from "./session-entry-handle.js";
 
-export async function prependSystemEvents(params: {
-  cfg: OpenClawConfig;
+async function persistSkillSnapshot(params: {
+  sessionEntryHandle?: ReplySessionEntryHandle;
+  sessionStore?: Record<string, SessionEntry>;
   sessionKey: string;
-  isMainSession: boolean;
-  isNewSession: boolean;
-  prefixedBodyBase: string;
-}): Promise<string> {
-  const compactSystemEvent = (line: string): string | null => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return null;
-    }
-    const lower = trimmed.toLowerCase();
-    if (lower.includes("reason periodic")) {
-      return null;
-    }
-    // Filter out the actual heartbeat prompt, but not cron jobs that mention "heartbeat"
-    // The heartbeat prompt starts with "Read HEARTBEAT.md" - cron payloads won't match this
-    if (lower.startsWith("read heartbeat.md")) {
-      return null;
-    }
-    // Also filter heartbeat poll/wake noise
-    if (lower.includes("heartbeat poll") || lower.includes("heartbeat wake")) {
-      return null;
-    }
-    if (trimmed.startsWith("Node:")) {
-      return trimmed.replace(/ · last input [^·]+/i, "").trim();
-    }
-    return trimmed;
+  storePath?: string;
+  currentEntry: SessionEntry;
+  skillsSnapshot: SessionEntry["skillsSnapshot"];
+  isFirstTurnInSession: boolean;
+  assertCurrent?: SessionSourceAssertion;
+}): Promise<SessionEntry | undefined> {
+  params.assertCurrent?.();
+  const updates = {
+    ...(params.isFirstTurnInSession ? { systemSent: true } : {}),
+    skillsSnapshot: params.skillsSnapshot,
   };
-
-  const resolveExplicitTimezone = (value: string): string | undefined => {
-    try {
-      new Intl.DateTimeFormat("en-US", { timeZone: value }).format(new Date());
-      return value;
-    } catch {
-      return undefined;
-    }
-  };
-
-  const resolveSystemEventTimezone = (cfg: OpenClawConfig) => {
-    const raw = cfg.agents?.defaults?.envelopeTimezone?.trim();
-    if (!raw) {
-      return { mode: "local" as const };
-    }
-    const lowered = raw.toLowerCase();
-    if (lowered === "utc" || lowered === "gmt") {
-      return { mode: "utc" as const };
-    }
-    if (lowered === "local" || lowered === "host") {
-      return { mode: "local" as const };
-    }
-    if (lowered === "user") {
-      return {
-        mode: "iana" as const,
-        timeZone: resolveUserTimezone(cfg.agents?.defaults?.userTimezone),
-      };
-    }
-    const explicit = resolveExplicitTimezone(raw);
-    return explicit ? { mode: "iana" as const, timeZone: explicit } : { mode: "local" as const };
-  };
-
-  const formatUtcTimestamp = (date: Date): string => {
-    const yyyy = String(date.getUTCFullYear()).padStart(4, "0");
-    const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-    const dd = String(date.getUTCDate()).padStart(2, "0");
-    const hh = String(date.getUTCHours()).padStart(2, "0");
-    const min = String(date.getUTCMinutes()).padStart(2, "0");
-    const sec = String(date.getUTCSeconds()).padStart(2, "0");
-    return `${yyyy}-${mm}-${dd}T${hh}:${min}:${sec}Z`;
-  };
-
-  const formatZonedTimestamp = (date: Date, timeZone?: string): string | undefined => {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-      timeZoneName: "short",
-    }).formatToParts(date);
-    const pick = (type: string) => parts.find((part) => part.type === type)?.value;
-    const yyyy = pick("year");
-    const mm = pick("month");
-    const dd = pick("day");
-    const hh = pick("hour");
-    const min = pick("minute");
-    const sec = pick("second");
-    const tz = [...parts]
-      .toReversed()
-      .find((part) => part.type === "timeZoneName")
-      ?.value?.trim();
-    if (!yyyy || !mm || !dd || !hh || !min || !sec) {
-      return undefined;
-    }
-    return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec}${tz ? ` ${tz}` : ""}`;
-  };
-
-  const formatSystemEventTimestamp = (ts: number, cfg: OpenClawConfig) => {
-    const date = new Date(ts);
-    if (Number.isNaN(date.getTime())) {
-      return "unknown-time";
-    }
-    const zone = resolveSystemEventTimezone(cfg);
-    if (zone.mode === "utc") {
-      return formatUtcTimestamp(date);
-    }
-    if (zone.mode === "local") {
-      return formatZonedTimestamp(date) ?? "unknown-time";
-    }
-    return formatZonedTimestamp(date, zone.timeZone) ?? "unknown-time";
-  };
-
-  const systemLines: string[] = [];
-  const queued = drainSystemEventEntries(params.sessionKey);
-  systemLines.push(
-    ...queued
-      .map((event) => {
-        const compacted = compactSystemEvent(event.text);
-        if (!compacted) {
-          return null;
-        }
-        return `[${formatSystemEventTimestamp(event.ts, params.cfg)}] ${compacted}`;
-      })
-      .filter((v): v is string => Boolean(v)),
+  if (!params.storePath) {
+    const current = params.sessionEntryHandle
+      ? params.sessionEntryHandle.get(params.sessionKey)
+      : params.sessionStore?.[params.sessionKey];
+    const nextEntry = { ...(current ?? params.currentEntry), ...updates };
+    publishReplySessionEntry(params, nextEntry);
+    return nextEntry;
+  }
+  const persistedEntry = await applySessionEntryOperation(
+    {
+      storePath: params.storePath,
+      sessionKey: params.sessionKey,
+    },
+    { kind: "fields", patch: updates },
+    { ...sessionEntryCommitGuardOptions(params.assertCurrent), preserveActivity: true },
   );
-  if (params.isMainSession && params.isNewSession) {
-    const summary = await buildChannelSummary(params.cfg);
-    if (summary.length > 0) {
-      systemLines.unshift(...summary);
-    }
-  }
-  if (systemLines.length === 0) {
-    return params.prefixedBodyBase;
-  }
-
-  const block = systemLines.map((l) => `System: ${l}`).join("\n");
-  return `${block}\n\n${params.prefixedBodyBase}`;
+  params.assertCurrent?.();
+  publishReplySessionEntry(params, persistedEntry ?? undefined);
+  return persistedEntry ?? undefined;
 }
 
 export async function ensureSkillSnapshot(params: {
+  agentId: string;
+  reader?: SessionEntryCohortReader;
   sessionEntry?: SessionEntry;
+  sessionEntryHandle?: ReplySessionEntryHandle;
   sessionStore?: Record<string, SessionEntry>;
   sessionKey?: string;
   storePath?: string;
   sessionId?: string;
   isFirstTurnInSession: boolean;
   workspaceDir: string;
+  executionWorkspaceDir?: string;
   cfg: OpenClawConfig;
-  /** If provided, only load skills with these names (for per-channel skill filtering) */
+  execOverrides?: ExecPolicyOverrides;
   skillFilter?: string[];
+  skillOverrides?: Record<string, boolean>;
+  assertCurrent?: SessionSourceAssertion;
 }): Promise<{
   sessionEntry?: SessionEntry;
   skillsSnapshot?: SessionEntry["skillsSnapshot"];
   systemSent: boolean;
 }> {
   const {
+    agentId,
     sessionEntry,
+    sessionEntryHandle,
     sessionStore,
     sessionKey,
-    storePath,
     sessionId,
     isFirstTurnInSession,
     workspaceDir,
     cfg,
     skillFilter,
+    skillOverrides,
   } = params;
+  const env = captureSessionTranscriptStorageEnvironment(process.env);
+  const cwd = process.cwd();
+  const assertCurrent = () => {
+    params.assertCurrent?.();
+    params.reader?.assertCurrent();
+  };
+  assertCurrent();
 
-  let nextEntry = sessionEntry;
-  let systemSent = sessionEntry?.systemSent ?? false;
-  const remoteEligibility = getRemoteSkillEligibility();
-  const snapshotVersion = getSkillsSnapshotVersion(workspaceDir);
-  ensureSkillsWatcher({ workspaceDir, config: cfg });
-  const shouldRefreshSnapshot =
-    snapshotVersion > 0 && (nextEntry?.skillsSnapshot?.version ?? 0) < snapshotVersion;
-
-  if (isFirstTurnInSession && sessionStore && sessionKey) {
-    const current = nextEntry ??
-      sessionStore[sessionKey] ?? {
+  let nextEntry = sessionEntryHandle?.getCurrent() ?? sessionEntry;
+  const execParams = {
+    cfg,
+    sessionEntry,
+    sessionKey,
+    agentId,
+    execOverrides: params.execOverrides,
+  };
+  const existingSnapshot = nextEntry?.skillsSnapshot;
+  const snapshotState = await withSandboxRuntimeStatusInWorker(
+    execParams,
+    { env, cwd, assertCurrent, reader: params.reader },
+    async (sandbox) => {
+      const execDefaults = await resolvePreparedExecDefaultsAsync(
+        prepareExecDefaults(execParams, sandbox),
+        () => loadExecApprovalsReadOnlyAsync({ env }),
+      );
+      assertCurrent();
+      const nodeSkillsEligibility = resolveNodeExecEligibility(execParams, execDefaults);
+      const result = await resolveReusableWorkspaceSkillSnapshot({
+        assertCurrent,
+        workspaceDir,
+        ...resolveSessionSkillExecutionWorkspace(nextEntry, params.executionWorkspaceDir),
+        config: cfg,
+        agentId,
+        skillFilter,
+        skillOverrides,
+        resolveEligibility: () => ({
+          nodeSkills: nodeSkillsEligibility,
+          remote: getRemoteSkillEligibility({ advertiseExecNode: nodeSkillsEligibility.canExec }),
+        }),
+        existingSnapshot,
+        librarySelections: nextEntry?.skillLibrarySelections,
+      });
+      assertCurrent();
+      return result;
+    },
+  );
+  const skillsSnapshot = snapshotState.snapshot;
+  if (
+    (sessionEntryHandle || sessionStore) &&
+    sessionKey &&
+    (isFirstTurnInSession || !existingSnapshot || snapshotState.shouldRefresh)
+  ) {
+    nextEntry = await persistSkillSnapshot({
+      ...params,
+      sessionKey,
+      currentEntry: nextEntry ?? {
         sessionId: sessionId ?? crypto.randomUUID(),
         updatedAt: Date.now(),
-      };
-    const skillSnapshot =
-      isFirstTurnInSession || !current.skillsSnapshot || shouldRefreshSnapshot
-        ? buildWorkspaceSkillSnapshot(workspaceDir, {
-            config: cfg,
-            skillFilter,
-            eligibility: { remote: remoteEligibility },
-            snapshotVersion,
-          })
-        : current.skillsSnapshot;
-    nextEntry = {
-      ...current,
-      sessionId: sessionId ?? current.sessionId ?? crypto.randomUUID(),
-      updatedAt: Date.now(),
-      systemSent: true,
-      skillsSnapshot: skillSnapshot,
-    };
-    sessionStore[sessionKey] = { ...sessionStore[sessionKey], ...nextEntry };
-    if (storePath) {
-      await updateSessionStore(storePath, (store) => {
-        store[sessionKey] = { ...store[sessionKey], ...nextEntry };
-      });
-    }
-    systemSent = true;
-  }
-
-  const skillsSnapshot = shouldRefreshSnapshot
-    ? buildWorkspaceSkillSnapshot(workspaceDir, {
-        config: cfg,
-        skillFilter,
-        eligibility: { remote: remoteEligibility },
-        snapshotVersion,
-      })
-    : (nextEntry?.skillsSnapshot ??
-      (isFirstTurnInSession
-        ? undefined
-        : buildWorkspaceSkillSnapshot(workspaceDir, {
-            config: cfg,
-            skillFilter,
-            eligibility: { remote: remoteEligibility },
-            snapshotVersion,
-          })));
-  if (
-    skillsSnapshot &&
-    sessionStore &&
-    sessionKey &&
-    !isFirstTurnInSession &&
-    (!nextEntry?.skillsSnapshot || shouldRefreshSnapshot)
-  ) {
-    const current = nextEntry ?? {
-      sessionId: sessionId ?? crypto.randomUUID(),
-      updatedAt: Date.now(),
-    };
-    nextEntry = {
-      ...current,
-      sessionId: sessionId ?? current.sessionId ?? crypto.randomUUID(),
-      updatedAt: Date.now(),
+      },
       skillsSnapshot,
-    };
-    sessionStore[sessionKey] = { ...sessionStore[sessionKey], ...nextEntry };
-    if (storePath) {
-      await updateSessionStore(storePath, (store) => {
-        store[sessionKey] = { ...store[sessionKey], ...nextEntry };
-      });
+    });
+    if (!nextEntry) {
+      return { sessionEntry: undefined, skillsSnapshot: undefined, systemSent: false };
     }
   }
 
-  return { sessionEntry: nextEntry, skillsSnapshot, systemSent };
+  if (sessionKey && (sessionEntryHandle || sessionStore)) {
+    nextEntry = sessionEntryHandle ? sessionEntryHandle.getCurrent() : sessionStore?.[sessionKey];
+  }
+  return { sessionEntry: nextEntry, skillsSnapshot, systemSent: nextEntry?.systemSent ?? false };
 }
 
-export async function incrementCompactionCount(params: {
-  sessionEntry?: SessionEntry;
-  sessionStore?: Record<string, SessionEntry>;
-  sessionKey?: string;
-  storePath?: string;
-  now?: number;
-  /** Token count after compaction - if provided, updates session token counts */
-  tokensAfter?: number;
-}): Promise<number | undefined> {
-  const {
-    sessionEntry,
-    sessionStore,
-    sessionKey,
-    storePath,
-    now = Date.now(),
-    tokensAfter,
-  } = params;
-  if (!sessionStore || !sessionKey) {
+export async function incrementCompactionCount(
+  params: Parameters<typeof projectCompactionAccountingPatch>[1] & {
+    agentId?: string;
+    sessionEntry?: SessionEntry;
+    sessionStore?: Record<string, SessionEntry>;
+    sessionKey?: string;
+    storePath: string;
+    expectedSession?: Pick<
+      InternalSessionEntry,
+      "sessionId" | "lifecycleRevision" | "activeWriterRunId"
+    >;
+    authorize?: () => boolean;
+  },
+): Promise<number | undefined> {
+  const { sessionStore, sessionKey, storePath, authorize } = params;
+  if (!sessionKey || !storePath) {
     return undefined;
   }
-  const entry = sessionStore[sessionKey] ?? sessionEntry;
-  if (!entry) {
+  const cachedEntry = sessionStore?.[sessionKey] ?? params.sessionEntry;
+  const initial: typeof params.expectedSession = params.expectedSession ?? cachedEntry;
+  if (!initial) {
     return undefined;
   }
-  const nextCount = (entry.compactionCount ?? 0) + 1;
-  // Build update payload with compaction count and optionally updated token counts
-  const updates: Partial<SessionEntry> = {
-    compactionCount: nextCount,
-    updatedAt: now,
+  const expected = {
+    sessionId: initial.sessionId,
+    lifecycleRevision: initial.lifecycleRevision,
+    activeWriterRunId: initial.activeWriterRunId,
   };
-  // If tokensAfter is provided, update the cached token counts to reflect post-compaction state
-  if (tokensAfter != null && tokensAfter > 0) {
-    updates.totalTokens = tokensAfter;
-    // Clear input/output breakdown since we only have the total estimate after compaction
-    updates.inputTokens = undefined;
-    updates.outputTokens = undefined;
+  let committed = false;
+  const authorityRevoked = new Error("compaction accounting authority revoked");
+  try {
+    const persisted = await applySessionEntryOperation(
+      { agentId: params.agentId, storePath, sessionKey },
+      {
+        kind: "compaction-accounting",
+        expected,
+        accounting: {
+          amount: params.amount,
+          compactionKind: params.compactionKind,
+          now: params.now,
+          tokensAfter: params.tokensAfter,
+          transcriptByteCompactionLatch: params.transcriptByteCompactionLatch,
+        },
+      },
+      {
+        onCommitted: (entry) => {
+          committed = true;
+          if (sessionStore) {
+            sessionStore[sessionKey] = entry;
+          }
+        },
+        workerGuard: {
+          assertCurrent: authorize
+            ? () => {
+                if (!authorize()) {
+                  throw authorityRevoked;
+                }
+              }
+            : undefined,
+        },
+      },
+    );
+    return committed ? persisted?.compactionCount : undefined;
+  } catch (error) {
+    if (error === authorityRevoked) {
+      return undefined;
+    }
+    throw error;
   }
-  sessionStore[sessionKey] = {
-    ...entry,
-    ...updates,
-  };
-  if (storePath) {
-    await updateSessionStore(storePath, (store) => {
-      store[sessionKey] = {
-        ...store[sessionKey],
-        ...updates,
-      };
-    });
-  }
-  return nextCount;
 }

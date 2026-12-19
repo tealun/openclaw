@@ -1,13 +1,16 @@
 import type { Command } from "commander";
+import {
+  formatCliOperatorError,
+  isExpectedCliError,
+  ReportedCliCommandError,
+} from "./failure-output.js";
+import { isJsonOutputModeActive } from "./json-output-mode.js";
+export { formatErrorMessage } from "../infra/errors.js";
 
-export type ManagerLookupResult<T> = {
+type ManagerLookupResult<T> = {
   manager: T | null;
   error?: string;
 };
-
-export function formatErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 export async function withManager<T>(params: {
   getManager: () => Promise<ManagerLookupResult<T>>;
@@ -40,15 +43,32 @@ export async function runCommandWithRuntime(
   try {
     await action();
   } catch (err) {
-    if (onError) {
-      onError(err);
-      return;
+    const { ExitError } = await import("../runtime.js");
+    if (err instanceof ExitError || isExpectedCliError(err)) {
+      throw err;
     }
-    runtime.error(String(err));
-    runtime.exit(1);
+    const jsonOutput = isJsonOutputModeActive(process.argv);
+    try {
+      if (onError) {
+        onError(err);
+      } else {
+        runtime.error(formatCliOperatorError(err));
+        if (!jsonOutput) {
+          runtime.exit(1);
+        }
+      }
+    } catch (error) {
+      if (!jsonOutput || !(error instanceof ExitError)) {
+        throw error;
+      }
+    }
+    if (jsonOutput) {
+      throw new ReportedCliCommandError(err);
+    }
   }
 }
 
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- Commander option values are typed by the caller.
 export function resolveOptionFromCommand<T>(
   command: Command | undefined,
   key: string,
@@ -59,7 +79,7 @@ export function resolveOptionFromCommand<T>(
     if (opts[key] !== undefined) {
       return opts[key];
     }
-    current = current.parent ?? undefined;
+    current = current.parent;
   }
   return undefined;
 }

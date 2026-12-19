@@ -1,22 +1,29 @@
-// Utilities for splitting outbound text into platform-sized chunks without
-// unintentionally breaking on newlines. Using [\s\S] keeps newlines inside
-// the chunk so messages are only split when they truly exceed the limit.
-
-import type { ChannelId } from "../channels/plugins/types.js";
-import type { OpenClawConfig } from "../config/config.js";
-import { findFenceSpanAt, isSafeFenceBreak, parseFenceSpans } from "../markdown/fences.js";
+import {
+  createGraphemeChunkEndFinder,
+  findGraphemeChunkEnd,
+  firstGraphemeClusterLength,
+  skipWhitespaceGraphemes,
+  trimEndWhitespaceGraphemes,
+} from "@openclaw/normalization-core/grapheme";
+import { normalizeChunkLimit } from "../../packages/markdown-core/src/chunk-text.js";
+import {
+  findFenceSpanAt,
+  parseFenceSpans,
+  type FenceSpan,
+} from "../../packages/markdown-core/src/fences.js";
+import { findMarkdownLinkSourceSpans } from "../../packages/markdown-core/src/link-spans.js";
+import { scanParenAwareBreakpoints } from "../../packages/markdown-core/src/text-breakpoints.js";
+import type { ChannelId } from "../channels/plugins/types.core.js";
+import { resolveChannelStreamingChunkMode } from "../channels/streaming-config-readers.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { resolveChannelAccountEntry } from "../routing/account-lookup.js";
 import { normalizeAccountId } from "../routing/session-key.js";
-import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel.js";
+import { chunkTextByBreakResolver } from "../shared/text-chunking.js";
+import { findCodeRegions, isInsideCode } from "../shared/text/code-regions.js";
+import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel-constants.js";
 
-export type TextChunkProvider = ChannelId | typeof INTERNAL_MESSAGE_CHANNEL;
+export type TextChunkProvider = ChannelId;
 
-/**
- * Chunking mode for outbound messages:
- * - "length": Split only when exceeding textChunkLimit (default)
- * - "newline": Prefer breaking on "soft" boundaries. Historically this split on every
- *   newline; now it only breaks on paragraph boundaries (blank lines) unless the text
- *   exceeds the length limit.
- */
 export type ChunkMode = "length" | "newline";
 
 const DEFAULT_CHUNK_LIMIT = 4000;
@@ -24,33 +31,25 @@ const DEFAULT_CHUNK_MODE: ChunkMode = "length";
 
 type ProviderChunkConfig = {
   textChunkLimit?: number;
-  chunkMode?: ChunkMode;
-  accounts?: Record<string, { textChunkLimit?: number; chunkMode?: ChunkMode }>;
+  streaming?: unknown;
+  accounts?: Record<string, { textChunkLimit?: number; streaming?: unknown }>;
 };
 
-function resolveChunkLimitForProvider(
-  cfgSection: ProviderChunkConfig | undefined,
+function resolveChunkConfig(
+  cfg: OpenClawConfig | undefined,
+  provider?: TextChunkProvider,
   accountId?: string | null,
-): number | undefined {
-  if (!cfgSection) {
-    return undefined;
+): { channel?: ProviderChunkConfig; account?: ProviderChunkConfig } {
+  if (!provider || provider === INTERNAL_MESSAGE_CHANNEL) {
+    return {};
   }
-  const normalizedAccountId = normalizeAccountId(accountId);
-  const accounts = cfgSection.accounts;
-  if (accounts && typeof accounts === "object") {
-    const direct = accounts[normalizedAccountId];
-    if (typeof direct?.textChunkLimit === "number") {
-      return direct.textChunkLimit;
-    }
-    const matchKey = Object.keys(accounts).find(
-      (key) => key.toLowerCase() === normalizedAccountId.toLowerCase(),
-    );
-    const match = matchKey ? accounts[matchKey] : undefined;
-    if (typeof match?.textChunkLimit === "number") {
-      return match.textChunkLimit;
-    }
-  }
-  return cfgSection.textChunkLimit;
+  const channels = cfg?.channels as Record<string, ProviderChunkConfig> | undefined;
+  const channel = channels?.[provider];
+  const accounts = channel?.accounts;
+  const account = accounts
+    ? resolveChannelAccountEntry(accounts, normalizeAccountId(accountId), provider)
+    : undefined;
+  return { channel, account };
 }
 
 export function resolveTextChunkLimit(
@@ -60,47 +59,15 @@ export function resolveTextChunkLimit(
   opts?: { fallbackLimit?: number },
 ): number {
   const fallback =
-    typeof opts?.fallbackLimit === "number" && opts.fallbackLimit > 0
+    opts?.fallbackLimit !== undefined && opts.fallbackLimit > 0
       ? opts.fallbackLimit
       : DEFAULT_CHUNK_LIMIT;
-  const providerOverride = (() => {
-    if (!provider || provider === INTERNAL_MESSAGE_CHANNEL) {
-      return undefined;
-    }
-    const channelsConfig = cfg?.channels as Record<string, unknown> | undefined;
-    const providerConfig = (channelsConfig?.[provider] ??
-      (cfg as Record<string, unknown> | undefined)?.[provider]) as ProviderChunkConfig | undefined;
-    return resolveChunkLimitForProvider(providerConfig, accountId);
-  })();
-  if (typeof providerOverride === "number" && providerOverride > 0) {
+  const { channel, account } = resolveChunkConfig(cfg, provider, accountId);
+  const providerOverride = account?.textChunkLimit ?? channel?.textChunkLimit;
+  if (providerOverride !== undefined && providerOverride > 0) {
     return providerOverride;
   }
   return fallback;
-}
-
-function resolveChunkModeForProvider(
-  cfgSection: ProviderChunkConfig | undefined,
-  accountId?: string | null,
-): ChunkMode | undefined {
-  if (!cfgSection) {
-    return undefined;
-  }
-  const normalizedAccountId = normalizeAccountId(accountId);
-  const accounts = cfgSection.accounts;
-  if (accounts && typeof accounts === "object") {
-    const direct = accounts[normalizedAccountId];
-    if (direct?.chunkMode) {
-      return direct.chunkMode;
-    }
-    const matchKey = Object.keys(accounts).find(
-      (key) => key.toLowerCase() === normalizedAccountId.toLowerCase(),
-    );
-    const match = matchKey ? accounts[matchKey] : undefined;
-    if (match?.chunkMode) {
-      return match.chunkMode;
-    }
-  }
-  return cfgSection.chunkMode;
 }
 
 export function resolveChunkMode(
@@ -108,21 +75,14 @@ export function resolveChunkMode(
   provider?: TextChunkProvider,
   accountId?: string | null,
 ): ChunkMode {
-  if (!provider || provider === INTERNAL_MESSAGE_CHANNEL) {
-    return DEFAULT_CHUNK_MODE;
-  }
-  const channelsConfig = cfg?.channels as Record<string, unknown> | undefined;
-  const providerConfig = (channelsConfig?.[provider] ??
-    (cfg as Record<string, unknown> | undefined)?.[provider]) as ProviderChunkConfig | undefined;
-  const mode = resolveChunkModeForProvider(providerConfig, accountId);
-  return mode ?? DEFAULT_CHUNK_MODE;
+  const { channel, account } = resolveChunkConfig(cfg, provider, accountId);
+  return (
+    resolveChannelStreamingChunkMode(account) ??
+    resolveChannelStreamingChunkMode(channel) ??
+    DEFAULT_CHUNK_MODE
+  );
 }
 
-/**
- * Split text on newlines, trimming line whitespace.
- * Blank lines are folded into the next non-empty line as leading "\n" prefixes.
- * Long lines can be split by length (default) or kept intact via splitLongLines:false.
- */
 export function chunkByNewline(
   text: string,
   maxLineLength: number,
@@ -135,7 +95,8 @@ export function chunkByNewline(
   if (!text) {
     return [];
   }
-  if (maxLineLength <= 0) {
+  const lineLimit = normalizeChunkLimit(maxLineLength);
+  if (lineLimit <= 0) {
     return text.trim() ? [text] : [];
   }
   const splitLongLines = opts?.splitLongLines !== false;
@@ -145,48 +106,43 @@ export function chunkByNewline(
   let pendingBlankLines = 0;
 
   for (const line of lines) {
-    const trimmed = line.trim();
+    const trimmed = trimEndWhitespaceGraphemes(line.slice(skipWhitespaceGraphemes(line)));
     if (!trimmed) {
       pendingBlankLines += 1;
       continue;
     }
 
-    const maxPrefix = Math.max(0, maxLineLength - 1);
-    const cappedBlankLines = pendingBlankLines > 0 ? Math.min(pendingBlankLines, maxPrefix) : 0;
-    const prefix = cappedBlankLines > 0 ? "\n".repeat(cappedBlankLines) : "";
+    const lineValue = trimLines ? trimmed : line;
+    const maxPrefix = pendingBlankLines
+      ? Math.max(0, lineLimit - firstGraphemeClusterLength(lineValue))
+      : 0;
+    const prefix = "\n".repeat(Math.min(pendingBlankLines, maxPrefix));
     pendingBlankLines = 0;
 
-    const lineValue = trimLines ? trimmed : line;
-    if (!splitLongLines || lineValue.length + prefix.length <= maxLineLength) {
+    if (!splitLongLines || lineValue.length + prefix.length <= lineLimit) {
       chunks.push(prefix + lineValue);
       continue;
     }
 
-    const firstLimit = Math.max(1, maxLineLength - prefix.length);
+    const rawLimit = Math.max(1, lineLimit - prefix.length);
+    const firstLimit = findGraphemeChunkEnd(lineValue, 0, rawLimit);
     const first = lineValue.slice(0, firstLimit);
     chunks.push(prefix + first);
     const remaining = lineValue.slice(firstLimit);
     if (remaining) {
-      chunks.push(...chunkText(remaining, maxLineLength));
+      chunks.push(...chunkText(remaining, lineLimit));
     }
   }
 
-  if (pendingBlankLines > 0 && chunks.length > 0) {
-    chunks[chunks.length - 1] += "\n".repeat(pendingBlankLines);
+  const lastChunk = chunks.at(-1);
+  if (pendingBlankLines > 0 && lastChunk !== undefined) {
+    const trailingLines = Math.min(pendingBlankLines, Math.max(0, lineLimit - lastChunk.length));
+    chunks[chunks.length - 1] = lastChunk + "\n".repeat(trailingLines);
   }
 
   return chunks;
 }
 
-/**
- * Split text into chunks on paragraph boundaries (blank lines), preserving lists and
- * single-newline line wraps inside paragraphs.
- *
- * - Only breaks at paragraph separators ("\n\n" or more, allowing whitespace on blank lines)
- * - Packs multiple paragraphs into a single chunk up to `limit`
- * - Falls back to length-based splitting when a single paragraph exceeds `limit`
- *   (unless `splitLongParagraphs` is disabled)
- */
 export function chunkByParagraph(
   text: string,
   limit: number,
@@ -200,62 +156,83 @@ export function chunkByParagraph(
   }
   const splitLongParagraphs = opts?.splitLongParagraphs !== false;
 
-  // Normalize to \n so blank line detection is consistent.
-  const normalized = text.replace(/\r\n?/g, "\n");
+  let normalizationCodeRegions: ReturnType<typeof findCodeRegions> | undefined;
+  const paragraphNormalized = text.replace(/\u2029/g, (separator: string, index: number) =>
+    isInsideCode(index, (normalizationCodeRegions ??= findCodeRegions(text))) ? separator : "\n\n",
+  );
+  if (paragraphNormalized !== text) {
+    normalizationCodeRegions = undefined;
+  }
+  const normalized = paragraphNormalized.replace(
+    /\r\n?|\u2028/g,
+    (separator: string, index: number) =>
+      separator === "\u2028" &&
+      isInsideCode(index, (normalizationCodeRegions ??= findCodeRegions(paragraphNormalized)))
+        ? separator
+        : "\n",
+  );
 
-  // Fast-path: if there are no blank-line paragraph separators, do not split.
-  // (We *do not* early-return based on `limit` — newline mode is about paragraph
-  // boundaries, not only exceeding a length limit.)
   const paragraphRe = /\n[\t ]*\n+/;
   if (!paragraphRe.test(normalized)) {
-    if (normalized.length <= limit) {
-      return [normalized];
-    }
-    if (!splitLongParagraphs) {
+    if (normalized.length <= limit || !splitLongParagraphs) {
       return [normalized];
     }
     return chunkText(normalized, limit);
   }
 
-  const spans = parseFenceSpans(normalized);
+  const codeRegions =
+    normalized === paragraphNormalized && normalizationCodeRegions
+      ? normalizationCodeRegions
+      : findCodeRegions(normalized);
 
   const parts: string[] = [];
-  const re = /\n[\t ]*\n+/g; // paragraph break: blank line(s), allowing whitespace
+  const separators: string[] = [];
+  const re = /\n[\t ]*\n+/g;
   let lastIndex = 0;
   for (const match of normalized.matchAll(re)) {
-    const idx = match.index ?? 0;
+    const idx = match.index;
 
-    // Do not split on blank lines that occur inside fenced code blocks.
-    if (!isSafeFenceBreak(spans, idx)) {
+    if (isInsideCode(idx, codeRegions)) {
       continue;
     }
 
     parts.push(normalized.slice(lastIndex, idx));
+    separators.push(match[0]);
     lastIndex = idx + match[0].length;
   }
   parts.push(normalized.slice(lastIndex));
 
   const chunks: string[] = [];
-  for (const part of parts) {
-    const paragraph = part.replace(/\s+$/g, "");
-    if (!paragraph.trim()) {
+  let currentChunk = "";
+
+  for (const [index, part] of parts.entries()) {
+    const paragraph = trimEndWhitespaceGraphemes(part);
+    if (!paragraph) {
       continue;
     }
-    if (paragraph.length <= limit) {
-      chunks.push(paragraph);
-    } else if (!splitLongParagraphs) {
-      chunks.push(paragraph);
-    } else {
-      chunks.push(...chunkText(paragraph, limit));
+    if (currentChunk) {
+      const candidate = `${currentChunk}${separators[index - 1] ?? "\n\n"}${paragraph}`;
+      if (candidate.length <= limit) {
+        currentChunk = candidate;
+        continue;
+      }
+      chunks.push(currentChunk);
+      currentChunk = "";
     }
+    if (paragraph.length <= limit) {
+      currentChunk = paragraph;
+    } else {
+      chunks.push(...(splitLongParagraphs ? chunkText(paragraph, limit) : [paragraph]));
+    }
+  }
+
+  if (currentChunk) {
+    chunks.push(currentChunk);
   }
 
   return chunks;
 }
 
-/**
- * Unified chunking function that dispatches based on mode.
- */
 export function chunkTextWithMode(text: string, limit: number, mode: ChunkMode): string[] {
   if (mode === "newline") {
     return chunkByParagraph(text, limit);
@@ -264,22 +241,14 @@ export function chunkTextWithMode(text: string, limit: number, mode: ChunkMode):
 }
 
 export function chunkMarkdownTextWithMode(text: string, limit: number, mode: ChunkMode): string[] {
+  const normalizedLimit = normalizeChunkLimit(limit);
   if (mode === "newline") {
-    // Paragraph chunking is fence-safe because we never split at arbitrary indices.
-    // If a paragraph must be split by length, defer to the markdown-aware chunker.
-    const paragraphChunks = chunkByParagraph(text, limit, { splitLongParagraphs: false });
-    const out: string[] = [];
-    for (const chunk of paragraphChunks) {
-      const nested = chunkMarkdownText(chunk, limit);
-      if (!nested.length && chunk) {
-        out.push(chunk);
-      } else {
-        out.push(...nested);
-      }
-    }
-    return out;
+    const paragraphChunks = chunkByParagraph(text, normalizedLimit, {
+      splitLongParagraphs: false,
+    });
+    return paragraphChunks.flatMap((chunk) => chunkMarkdownText(chunk, normalizedLimit));
   }
-  return chunkMarkdownText(text, limit);
+  return chunkMarkdownText(text, normalizedLimit);
 }
 
 function splitByNewline(
@@ -299,202 +268,184 @@ function splitByNewline(
 }
 
 export function chunkText(text: string, limit: number): string[] {
-  if (!text) {
-    return [];
-  }
-  if (limit <= 0) {
-    return [text];
-  }
-  if (text.length <= limit) {
-    return [text];
-  }
-
-  const chunks: string[] = [];
-  let remaining = text;
-
-  while (remaining.length > limit) {
-    const window = remaining.slice(0, limit);
-
-    // 1) Prefer a newline break inside the window (outside parentheses).
-    const { lastNewline, lastWhitespace } = scanParenAwareBreakpoints(window);
-
-    // 2) Otherwise prefer the last whitespace (word boundary) inside the window.
-    let breakIdx = lastNewline > 0 ? lastNewline : lastWhitespace;
-
-    // 3) Fallback: hard break exactly at the limit.
-    if (breakIdx <= 0) {
-      breakIdx = limit;
-    }
-
-    const rawChunk = remaining.slice(0, breakIdx);
-    const chunk = rawChunk.trimEnd();
-    if (chunk.length > 0) {
-      chunks.push(chunk);
-    }
-
-    // If we broke on whitespace/newline, skip that separator; for hard breaks keep it.
-    const brokeOnSeparator = breakIdx < remaining.length && /\s/.test(remaining[breakIdx]);
-    const nextStart = Math.min(remaining.length, breakIdx + (brokeOnSeparator ? 1 : 0));
-    remaining = remaining.slice(nextStart).trimStart();
-  }
-
-  if (remaining.length) {
-    chunks.push(remaining);
-  }
-
-  return chunks;
+  return chunkTextByBreakResolver(text, limit, (window) => {
+    const { lastNewline, lastWhitespace } = scanParenAwareBreakpoints(window, 0, window.length);
+    return lastNewline > 0 ? lastNewline : lastWhitespace;
+  });
 }
 
 export function chunkMarkdownText(text: string, limit: number): string[] {
+  const normalizedLimit = normalizeChunkLimit(limit);
   if (!text) {
     return [];
   }
-  if (limit <= 0) {
-    return [text];
-  }
-  if (text.length <= limit) {
+  if (normalizedLimit <= 0 || text.length <= normalizedLimit) {
     return [text];
   }
 
   const chunks: string[] = [];
-  let remaining = text;
+  const findEnd = createGraphemeChunkEndFinder(text);
+  const spans = parseFenceSpans(text);
+  const links = findMarkdownLinkSourceSpans(text).filter(
+    ([linkStart, linkEnd]) => linkEnd - linkStart <= normalizedLimit,
+  );
+  const breakSpans = [...spans, ...links.map(([start, end]) => ({ start, end }))].toSorted(
+    (left, right) => left.start - right.start,
+  );
+  let linkIndex = 0;
+  let start = 0;
+  let reopenFence: FenceSpan | undefined;
 
-  while (remaining.length > limit) {
-    const spans = parseFenceSpans(remaining);
-    const window = remaining.slice(0, limit);
+  while (start < text.length) {
+    const reopenLine = reopenFence ? resolveFenceReopenLine(reopenFence, normalizedLimit) : "";
+    const reopenPrefix = reopenLine ? `${reopenLine}\n` : "";
+    const contentLimit = Math.max(1, normalizedLimit - reopenPrefix.length);
+    if (text.length - start <= contentLimit) {
+      const finalChunk = `${reopenPrefix}${text.slice(start)}`;
+      if (finalChunk.length > 0) {
+        chunks.push(finalChunk);
+      }
+      break;
+    }
 
-    const softBreak = pickSafeBreakIndex(window, spans);
-    let breakIdx = softBreak > 0 ? softBreak : limit;
+    reopenFence = undefined;
+    const windowEnd = Math.min(text.length, start + contentLimit);
+    const softBreak = pickSafeBreakIndex(text, start, windowEnd, breakSpans);
+    let breakIdx = findEnd(start, windowEnd, softBreak);
+    let link = links[linkIndex];
+    while (link && link[1] <= breakIdx) {
+      linkIndex += 1;
+      link = links[linkIndex];
+    }
+    if (link && link[0] > start && link[0] < breakIdx) {
+      breakIdx = findEnd(start, link[0]);
+    }
 
-    const initialFence = isSafeFenceBreak(spans, breakIdx)
-      ? undefined
-      : findFenceSpanAt(spans, breakIdx);
+    const initialFence = findFenceSpanAt(spans, breakIdx);
 
     let fenceToSplit = initialFence;
     if (initialFence) {
       const closeLine = `${initialFence.indent}${initialFence.marker}`;
-      const maxIdxIfNeedNewline = limit - (closeLine.length + 1);
-
-      if (maxIdxIfNeedNewline <= 0) {
+      if (!resolveFenceReopenLine(initialFence, normalizedLimit)) {
+        breakIdx = findEnd(start, windowEnd);
         fenceToSplit = undefined;
-        breakIdx = limit;
       } else {
+        const maxIdxIfNeedNewline = start + (contentLimit - (closeLine.length + 1));
         const minProgressIdx = Math.min(
-          remaining.length,
-          initialFence.start + initialFence.openLine.length + 2,
+          text.length,
+          reopenPrefix
+            ? start + 1
+            : Math.max(start + 1, initialFence.start + initialFence.openLine.length + 2),
         );
-        const maxIdxIfAlreadyNewline = limit - closeLine.length;
+        const maxIdxIfAlreadyNewline = start + (contentLimit - closeLine.length);
 
         let pickedNewline = false;
-        let lastNewline = remaining.lastIndexOf("\n", Math.max(0, maxIdxIfAlreadyNewline - 1));
-        while (lastNewline !== -1) {
+        let lastNewline = text.lastIndexOf("\n", Math.max(start, maxIdxIfAlreadyNewline - 1));
+        while (lastNewline >= start) {
           const candidateBreak = lastNewline + 1;
           if (candidateBreak < minProgressIdx) {
             break;
           }
           const candidateFence = findFenceSpanAt(spans, candidateBreak);
           if (candidateFence && candidateFence.start === initialFence.start) {
-            breakIdx = Math.max(1, candidateBreak);
+            breakIdx = candidateBreak;
             pickedNewline = true;
             break;
           }
-          lastNewline = remaining.lastIndexOf("\n", lastNewline - 1);
+          lastNewline = text.lastIndexOf("\n", lastNewline - 1);
         }
 
-        if (!pickedNewline) {
-          if (minProgressIdx > maxIdxIfAlreadyNewline) {
-            fenceToSplit = undefined;
-            breakIdx = limit;
-          } else {
-            breakIdx = Math.max(minProgressIdx, maxIdxIfNeedNewline);
-          }
+        if (!pickedNewline && minProgressIdx >= maxIdxIfAlreadyNewline) {
+          breakIdx = findEnd(start, windowEnd);
+          fenceToSplit = undefined;
+          reopenFence = initialFence;
+        } else {
+          breakIdx = findEnd(
+            start,
+            pickedNewline ? maxIdxIfAlreadyNewline : maxIdxIfNeedNewline,
+            pickedNewline ? breakIdx : maxIdxIfNeedNewline,
+          );
+          const fenceAtBreak = findFenceSpanAt(spans, breakIdx);
+          fenceToSplit =
+            fenceAtBreak && fenceAtBreak.start === initialFence.start ? fenceAtBreak : undefined;
         }
       }
-
-      const fenceAtBreak = findFenceSpanAt(spans, breakIdx);
-      fenceToSplit =
-        fenceAtBreak && fenceAtBreak.start === initialFence.start ? fenceAtBreak : undefined;
     }
 
-    let rawChunk = remaining.slice(0, breakIdx);
-    if (!rawChunk) {
+    const rawContent = text.slice(start, breakIdx);
+    if (!rawContent) {
       break;
     }
 
-    const brokeOnSeparator = breakIdx < remaining.length && /\s/.test(remaining[breakIdx]);
-    const nextStart = Math.min(remaining.length, breakIdx + (brokeOnSeparator ? 1 : 0));
-    let next = remaining.slice(nextStart);
+    let rawChunk = `${reopenPrefix}${rawContent}`;
+    let nextStart = breakIdx;
 
     if (fenceToSplit) {
       const closeLine = `${fenceToSplit.indent}${fenceToSplit.marker}`;
       rawChunk = rawChunk.endsWith("\n") ? `${rawChunk}${closeLine}` : `${rawChunk}\n${closeLine}`;
-      next = `${fenceToSplit.openLine}\n${next}`;
-    } else {
-      next = stripLeadingNewlines(next);
+      reopenFence = fenceToSplit;
+    } else if (!initialFence) {
+      nextStart = skipWhitespaceGraphemes(text, breakIdx, 1);
+      nextStart = skipLeadingNewlines(text, nextStart);
     }
 
     chunks.push(rawChunk);
-    remaining = next;
-  }
-
-  if (remaining.length) {
-    chunks.push(remaining);
+    start = nextStart;
   }
   return chunks;
 }
 
-function stripLeadingNewlines(value: string): string {
-  let i = 0;
+function resolveFenceReopenLine(fence: FenceSpan, limit: number): string {
+  const markerLine = `${fence.indent}${fence.marker}`;
+  if (fence.openLine.length + markerLine.length + 3 <= limit) {
+    return fence.openLine;
+  }
+  return markerLine.length * 2 + 3 <= limit ? markerLine : "";
+}
+
+function skipLeadingNewlines(value: string, start = 0): number {
+  let i = value[start] === "\n" ? skipWhitespaceGraphemes(value, start, 1) : start;
+  if (i === start) {
+    return start;
+  }
   while (i < value.length && value[i] === "\n") {
     i++;
   }
-  return i > 0 ? value.slice(i) : value;
+  return i;
 }
 
-function pickSafeBreakIndex(window: string, spans: ReturnType<typeof parseFenceSpans>): number {
-  const { lastNewline, lastWhitespace } = scanParenAwareBreakpoints(window, (index) =>
-    isSafeFenceBreak(spans, index),
+function pickSafeBreakIndex(
+  text: string,
+  start: number,
+  end: number,
+  spans: ReadonlyArray<{ start: number; end: number }>,
+): number {
+  let fenceIndex = 0;
+  let high = spans.length;
+  while (fenceIndex < high) {
+    const mid = Math.floor((fenceIndex + high) / 2);
+    const span = spans[mid];
+    if (span && span.end <= start) {
+      fenceIndex = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  let fence = fenceIndex < spans.length ? spans[fenceIndex] : undefined;
+  const { lastNewline, lastWhitespace } = scanParenAwareBreakpoints(
+    text,
+    start,
+    end,
+    spans.length > 0
+      ? (index) => {
+          while (fence && fence.end <= index) {
+            fenceIndex += 1;
+            fence = fenceIndex < spans.length ? spans[fenceIndex] : undefined;
+          }
+          return fence && index > fence.start ? fence.end : undefined;
+        }
+      : undefined,
   );
 
-  if (lastNewline > 0) {
-    return lastNewline;
-  }
-  if (lastWhitespace > 0) {
-    return lastWhitespace;
-  }
-  return -1;
-}
-
-function scanParenAwareBreakpoints(
-  window: string,
-  isAllowed: (index: number) => boolean = () => true,
-): { lastNewline: number; lastWhitespace: number } {
-  let lastNewline = -1;
-  let lastWhitespace = -1;
-  let depth = 0;
-
-  for (let i = 0; i < window.length; i++) {
-    if (!isAllowed(i)) {
-      continue;
-    }
-    const char = window[i];
-    if (char === "(") {
-      depth += 1;
-      continue;
-    }
-    if (char === ")" && depth > 0) {
-      depth -= 1;
-      continue;
-    }
-    if (depth !== 0) {
-      continue;
-    }
-    if (char === "\n") {
-      lastNewline = i;
-    } else if (/\s/.test(char)) {
-      lastWhitespace = i;
-    }
-  }
-
-  return { lastNewline, lastWhitespace };
+  return lastNewline > start ? lastNewline : lastWhitespace > start ? lastWhitespace : -1;
 }

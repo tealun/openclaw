@@ -1,665 +1,792 @@
-import type { AgentTool } from "@mariozechner/pi-agent-core";
-import { Type } from "@sinclair/typebox";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import type { Static } from "typebox";
 import {
+  acknowledgeInternalToolResult,
+  attachInternalToolResultAcknowledgement,
+} from "../../packages/agent-core/src/internal-hooks.js";
+import { getAgentToolExecutionContext } from "../../packages/agent-core/src/tool-execution-context.js";
+import { ToolInterruptedByUser } from "../../packages/agent-core/src/tool-interruption.js";
+import { createAbortError as createNamedAbortError } from "../infra/abort-signal.js";
+import { formatDurationCompact } from "../infra/format-time/format-duration.ts";
+import { getDiagnosticSessionState } from "../logging/diagnostic-session-state.js";
+import type { ManagedRunStdin } from "../process/supervisor/types.js";
+import type { SessionControllerWatchdogAttempt } from "../sessions/session-controller.watchdog.types.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { cancelBackgroundExecSession, isConfirmedRequestedStop } from "./bash-process-control.js";
+import { missingProcessMessage } from "./bash-process-id.js";
+import {
+  acknowledgeNotifyOnExitFrom,
+  type ProcessSession,
+  compareProcessSessionStartOrder,
   deleteSession,
-  drainSession,
   getFinishedSession,
   getSession,
   listFinishedSessions,
+  listRunJobs,
+  releaseRunJob,
   listRunningSessions,
-  markExited,
-  setJobTtlMs,
+  prepareSessionPoll,
+  waitForExecSession,
+  waitForSessionPoll,
 } from "./bash-process-registry.js";
+import { createProcessToolScope } from "./bash-process-scope.js";
+import { describeProcessTool } from "./bash-tools.descriptions.js";
 import {
+  EXEC_MANUAL_COLLECTION_FOLLOW_UP,
+  renderExecDroppedOutputNote,
+  appendExecTimeoutRetryGuidance,
+  describeExitWake,
+  hasExitWake,
+  renderExecExitLabel,
+} from "./bash-tools.exec-output.js";
+import { ProcessToolOutputSchema } from "./bash-tools.process-schema.js";
+import {
+  isProcessObservationAction,
+  PROCESS_OBSERVATION_REPEATABLE,
+  processSchema,
+} from "./bash-tools.schemas.js";
+import {
+  clampWithDefault,
   deriveSessionName,
-  formatDuration,
-  killSession,
-  pad,
+  formatProcessListLabel,
+  readEnvInt,
   sliceLogLines,
-  truncateMiddle,
 } from "./bash-tools.shared.js";
-import { encodeKeySequence, encodePaste } from "./pty-keys.js";
+import { recordCommandPoll, resetCommandPollCount } from "./command-poll-backoff.js";
+import { encodeKeySequence, encodePaste, hasCursorModeSensitiveKeys } from "./pty-keys.js";
+import type { AgentToolResult } from "./runtime/index.js";
+import { markShellPollResult } from "./shell-call-receipt.js";
+import { PROCESS_TOOL_DISPLAY_SUMMARY } from "./tool-description-presets.js";
+import { waitForInFlightExecWorkIdle } from "./tool-search-scheduling.js";
+import { ToolInputError, type AgentToolWithMeta } from "./tools/common.js";
+import { failText, textResult } from "./tools/tool-results.js";
 
 export type ProcessToolDefaults = {
-  cleanupMs?: number;
+  readOnly?: boolean;
+  includeAncestors?: boolean;
+  hasCronTool?: boolean;
+  inputWaitIdleMs?: number;
   scopeKey?: string;
+  sessionKey?: string;
+  agentId?: string;
+  sessionStore?: string;
+  sandboxContainerName?: string;
 };
 
-const processSchema = Type.Object({
-  action: Type.String({ description: "Process action" }),
-  sessionId: Type.Optional(Type.String({ description: "Session id for actions other than list" })),
-  data: Type.Optional(Type.String({ description: "Data to write for write" })),
-  keys: Type.Optional(
-    Type.Array(Type.String(), { description: "Key tokens to send for send-keys" }),
-  ),
-  hex: Type.Optional(Type.Array(Type.String(), { description: "Hex bytes to send for send-keys" })),
-  literal: Type.Optional(Type.String({ description: "Literal string for send-keys" })),
-  text: Type.Optional(Type.String({ description: "Text to paste for paste" })),
-  bracketed: Type.Optional(Type.Boolean({ description: "Wrap paste in bracketed mode" })),
-  eof: Type.Optional(Type.Boolean({ description: "Close stdin after write" })),
-  offset: Type.Optional(Type.Number({ description: "Log offset" })),
-  limit: Type.Optional(Type.Number({ description: "Log length" })),
-});
+const DEFAULT_LOG_TAIL_LINES = 200;
+const DEFAULT_INPUT_WAIT_IDLE_MS = 15_000;
+const MIN_INPUT_WAIT_IDLE_MS = 1_000;
+const MAX_INPUT_WAIT_IDLE_MS = 10 * 60 * 1000;
+const PROCESS_TOOL_ACTIONS = (
+  processSchema.properties.action as typeof processSchema.properties.action & {
+    enum: readonly string[];
+  }
+).enum;
+type ProcessToolAction = (typeof PROCESS_TOOL_ACTIONS)[number];
+const pollScopeByAssistantMessage = new WeakMap<object, object>();
+
+function currentPollScope(): object | undefined {
+  const assistantMessage = getAgentToolExecutionContext()?.assistantMessage;
+  if (!assistantMessage) {
+    return undefined;
+  }
+  const existing = pollScopeByAssistantMessage.get(assistantMessage);
+  if (existing) {
+    return existing;
+  }
+  const scope = {};
+  pollScopeByAssistantMessage.set(assistantMessage, scope);
+  return scope;
+}
+
+function resolveLogSliceWindow(offset?: number, limit?: number) {
+  const usingDefaultTail = offset === undefined && limit === undefined;
+  const effectiveLimit =
+    typeof limit === "number" && Number.isFinite(limit)
+      ? Math.max(1, Math.floor(limit))
+      : usingDefaultTail
+        ? DEFAULT_LOG_TAIL_LINES
+        : undefined;
+  return { effectiveOffset: offset, effectiveLimit, usingDefaultTail };
+}
+
+function defaultTailNote(totalLines: number, usingDefaultTail: boolean) {
+  if (!usingDefaultTail || totalLines <= DEFAULT_LOG_TAIL_LINES) {
+    return "";
+  }
+  return `\n\n[showing last ${DEFAULT_LOG_TAIL_LINES} of ${totalLines} lines; pass offset/limit to page]`;
+}
+
+const MAX_POLL_WAIT_MS = 30_000;
+
+function isWritableStdin(stdin: ManagedRunStdin | undefined): stdin is ManagedRunStdin {
+  if (!stdin || stdin.destroyed) {
+    return false;
+  }
+  if (stdin.writable === false || stdin.writableEnded === true || stdin.writableFinished === true) {
+    return false;
+  }
+  return true;
+}
+
+async function writeProcessStdin(stdin: ManagedRunStdin, data: string | Buffer) {
+  await new Promise<void>((resolve, reject) => {
+    stdin.write(data, (err) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
+function resolvePollWaitMs(value: unknown) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.min(MAX_POLL_WAIT_MS, Math.floor(value)));
+  }
+  if (typeof value === "string" && /^[+-]?\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    if (Number.isSafeInteger(parsed)) {
+      return Math.max(0, Math.min(MAX_POLL_WAIT_MS, parsed));
+    }
+  }
+  return 0;
+}
+
+function recordPollRetrySuggestion(
+  sessionId: string,
+  hasNewOutput: boolean,
+): ReturnType<typeof recordCommandPoll> | undefined {
+  try {
+    const sessionState = getDiagnosticSessionState({ sessionId });
+    return recordCommandPoll(sessionState, sessionId, hasNewOutput);
+  } catch {
+    return undefined;
+  }
+}
+
+function resetPollRetrySuggestion(sessionId: string): void {
+  try {
+    const sessionState = getDiagnosticSessionState({ sessionId });
+    resetCommandPollCount(sessionState, sessionId);
+  } catch {}
+}
+
+function finishedSessionDetails(sessionId: string, finished: ProcessSession) {
+  return {
+    status:
+      finished.terminalStatus === "completed" || isConfirmedRequestedStop(finished)
+        ? "completed"
+        : "failed",
+    sessionId,
+    exitCode: finished.exitCode ?? undefined,
+    ...(finished.exitSignal != null ? { exitSignal: finished.exitSignal } : {}),
+    ...(finished.exitReason
+      ? {
+          exitReason: finished.exitReason,
+          timedOut:
+            finished.exitReason === "overall-timeout" ||
+            finished.exitReason === "no-output-timeout",
+        }
+      : {}),
+    ...(finished.noOutputTimedOut !== undefined
+      ? { noOutputTimedOut: finished.noOutputTimedOut }
+      : {}),
+    ...(finished.finalizationFailed ? { finalizationFailed: true } : {}),
+    name: deriveSessionName(finished.command),
+  };
+}
+
+function finishedSessionText(finished: ProcessSession): string {
+  if (finished.exitReason === "memory-limit") {
+    return "Process killed for exceeding its host memory bound. Reduce concurrency or input size, or split the work.";
+  }
+  if (isConfirmedRequestedStop(finished)) {
+    return `Process stopped by request (${renderExecExitLabel(finished)}).`;
+  }
+  return (
+    `Process exited with ${renderExecExitLabel(finished)}.` +
+    (finished.finalizationFailed ? " Cleanup failed; use process log for details." : "")
+  );
+}
+
+export function collectFinishedProcess(
+  finished: ProcessSession,
+  reader: Pick<ProcessToolDefaults, "agentId" | "sessionKey"> | undefined,
+  pollScope = currentPollScope(),
+) {
+  resetPollRetrySuggestion(finished.id);
+  const delivery = prepareSessionPoll(finished, pollScope);
+  const { output: unreadOutput, outputDropped } = delivery;
+  const output = unreadOutput.trim();
+  const retainedOutputNote = outputDropped
+    ? getFinishedSession(finished.id) === finished
+      ? "[earlier output is omitted from this poll; use action=log with offset and limit to inspect retained output]\n\n"
+      : "[earlier output is omitted from this poll; omitted output is no longer available through action=log]\n\n"
+    : "";
+  const text = appendExecTimeoutRetryGuidance(
+    renderExecDroppedOutputNote(finished) +
+      retainedOutputNote +
+      (output || "(no new output)") +
+      `\n\n${finishedSessionText(finished)}`,
+    finished.exitReason,
+  );
+  return {
+    text,
+    details: finishedSessionDetails(finished.id, finished),
+    acknowledge: () => {
+      delivery.acknowledge();
+      acknowledgeNotifyOnExitFrom(finished, reader);
+    },
+  };
+}
+
+export async function awaitRunJob(
+  scopeKey: string,
+  params: {
+    signal?: AbortSignal;
+    watchdogAttempt?: SessionControllerWatchdogAttempt;
+    reader?: Pick<ProcessToolDefaults, "agentId" | "sessionKey">;
+  } = {},
+) {
+  const { signal } = params;
+  const exited = () =>
+    listRunJobs(scopeKey).filter((session) => session.exited && !session.finalizing);
+  if (!signal?.aborted) {
+    const wait = params.watchdogAttempt?.beginWait({
+      kind: "runtime_owned",
+      isCurrent: () => signal?.aborted !== true,
+    });
+    const aborted = createDeferredCore();
+    const onAbort = () => aborted.resolve();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([aborted.promise, waitForInFlightExecWorkIdle()]);
+      const running = listRunJobs(scopeKey).filter(
+        (session) => !session.exited || session.finalizing,
+      );
+      if (exited().length === 0 && running.length > 0 && !signal?.aborted) {
+        for (const session of running) {
+          if (!session.exited && isWritableStdin(session.stdin)) {
+            session.stdin.end();
+          }
+        }
+        await Promise.race([aborted.promise, ...running.map(waitForExecSession)]);
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      wait?.close();
+    }
+  }
+  const [session] = signal?.aborted ? [] : exited();
+  if (!session) {
+    return undefined;
+  }
+  const result = finishedProcessResult(session, params.reader, {});
+  return {
+    id: session.id,
+    status: finishedSessionText(session),
+    result,
+    acknowledge: () => {
+      acknowledgeInternalToolResult(result);
+      releaseRunJob(session);
+    },
+  };
+}
+
+function finishedProcessResult(
+  finished: ProcessSession,
+  reader: Pick<ProcessToolDefaults, "agentId" | "sessionKey"> | undefined,
+  pollScope: object | undefined,
+): AgentToolResult<unknown> {
+  const { text, details, acknowledge } = collectFinishedProcess(finished, reader, pollScope);
+  return attachInternalToolResultAcknowledgement(
+    textResult(text, { ...details, output: text, aggregated: finished.aggregated }),
+    acknowledge,
+  );
+}
+
+function finishedPollResult(
+  finished: ProcessSession,
+  pollScope: object | undefined,
+  pollCallId: string,
+  reader: ProcessToolDefaults | undefined,
+): AgentToolResult<unknown> {
+  return markShellPollResult(
+    finishedProcessResult(finished, reader, pollScope),
+    finished,
+    pollCallId,
+  );
+}
+
+function createAbortError(reason: unknown): Error {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  return createNamedAbortError(typeof reason === "string" ? reason : "Aborted");
+}
+
+function assertSupportedProcessParams(args: unknown): void {
+  if (isRecord(args) && Object.hasOwn(args, "timeoutMs")) {
+    throw new ToolInputError('process parameter "timeoutMs" is unsupported; use "timeout" instead');
+  }
+}
 
 export function createProcessTool(
   defaults?: ProcessToolDefaults,
-  // oxlint-disable-next-line typescript/no-explicit-any
-): AgentTool<any> {
-  if (defaults?.cleanupMs !== undefined) {
-    setJobTtlMs(defaults.cleanupMs);
-  }
-  const scopeKey = defaults?.scopeKey;
-  const isInScope = (session?: { scopeKey?: string } | null) =>
-    !scopeKey || session?.scopeKey === scopeKey;
+): AgentToolWithMeta<typeof processSchema, unknown> {
+  const inputWaitIdleMs = clampWithDefault(
+    defaults?.inputWaitIdleMs ?? readEnvInt("OPENCLAW_PROCESS_INPUT_WAIT_IDLE_MS"),
+    DEFAULT_INPUT_WAIT_IDLE_MS,
+    MIN_INPUT_WAIT_IDLE_MS,
+    MAX_INPUT_WAIT_IDLE_MS,
+  );
 
-  return {
+  const describeRunningSession = (session: ProcessSession) => {
+    const lastOutputAt = session.processActivity?.lastOutputAtMs ?? session.startedAt;
+    const stdinWritable = isWritableStdin(session.stdin);
+    return {
+      ...(hasExitWake(session) ? {} : { followUp: EXEC_MANUAL_COLLECTION_FOLLOW_UP }),
+      stdinWritable,
+      waitingForInput: stdinWritable && Date.now() - lastOutputAt >= inputWaitIdleMs,
+    };
+  };
+
+  const buildInputWaitHint = (waitingForInput: boolean) => {
+    if (!waitingForInput) {
+      return "";
+    }
+    return "\n\nNo new output; this session may be waiting for input. Use process write, send-keys, submit, or paste to provide input.";
+  };
+
+  const tool: AgentToolWithMeta<typeof processSchema, unknown> = {
     name: "process",
     label: "process",
-    description:
-      "Manage running exec sessions: list, poll, log, write, send-keys, submit, paste, kill.",
+    displaySummary: PROCESS_TOOL_DISPLAY_SUMMARY,
+    description: describeProcessTool({ hasCronTool: defaults?.hasCronTool === true }),
     parameters: processSchema,
-    execute: async (_toolCallId, args) => {
-      const params = args as {
-        action:
-          | "list"
-          | "poll"
-          | "log"
-          | "write"
-          | "send-keys"
-          | "submit"
-          | "paste"
-          | "kill"
-          | "clear"
-          | "remove";
-        sessionId?: string;
-        data?: string;
-        keys?: string[];
-        hex?: string[];
-        literal?: string;
-        text?: string;
-        bracketed?: boolean;
-        eof?: boolean;
-        offset?: number;
-        limit?: number;
+    interruptible: isProcessObservationAction,
+    repeatable: PROCESS_OBSERVATION_REPEATABLE,
+    outputSchema: ProcessToolOutputSchema,
+    execute: async (toolCallId, args, signal, _onUpdate): Promise<AgentToolResult<unknown>> => {
+      const assertCallerCurrent = () => {
+        signal?.throwIfAborted();
+      };
+      assertCallerCurrent();
+      assertSupportedProcessParams(args);
+      const action = (args as { action?: unknown }).action;
+      if (!PROCESS_TOOL_ACTIONS.includes(action as ProcessToolAction)) {
+        return failText(
+          `Invalid process action. Expected one of: ${PROCESS_TOOL_ACTIONS.join(", ")}`,
+        );
+      }
+      if (defaults?.readOnly && !isProcessObservationAction(args)) {
+        return failText(
+          "This turn can only list, poll, or log processes. Start a separately approved exec command instead of controlling an existing process.",
+        );
+      }
+      const params = args as Omit<Static<typeof processSchema>, "timeout"> & {
+        timeout?: unknown;
       };
 
+      await using scope = createProcessToolScope(defaults ?? {}, assertCallerCurrent);
+      const { isInScope, assertCurrent } = scope;
+
       if (params.action === "list") {
-        const running = listRunningSessions()
+        await scope.resolveAncestorScopes();
+        for (const session of listRunningSessions().filter((record) => isInScope(record))) {
+          await session.durable?.observe();
+        }
+        const sessions = [...listRunningSessions(), ...listFinishedSessions()]
           .filter((s) => isInScope(s))
-          .map((s) => ({
-            sessionId: s.id,
-            status: "running",
-            pid: s.pid ?? undefined,
-            startedAt: s.startedAt,
-            runtimeMs: Date.now() - s.startedAt,
-            cwd: s.cwd,
-            command: s.command,
-            name: deriveSessionName(s.command),
-            tail: s.tail,
-            truncated: s.truncated,
-          }));
-        const finished = listFinishedSessions()
-          .filter((s) => isInScope(s))
-          .map((s) => ({
-            sessionId: s.id,
-            status: s.status,
-            startedAt: s.startedAt,
-            endedAt: s.endedAt,
-            runtimeMs: s.endedAt - s.startedAt,
-            cwd: s.cwd,
-            command: s.command,
-            name: deriveSessionName(s.command),
-            tail: s.tail,
-            truncated: s.truncated,
-            exitCode: s.exitCode ?? undefined,
-            exitSignal: s.exitSignal ?? undefined,
-          }));
-        const lines = [...running, ...finished]
-          .toSorted((a, b) => b.startedAt - a.startedAt)
-          .map((s) => {
-            const label = s.name ? truncateMiddle(s.name, 80) : truncateMiddle(s.command, 120);
-            return `${s.sessionId} ${pad(s.status, 9)} ${formatDuration(s.runtimeMs)} :: ${label}`;
-          });
-        return {
-          content: [
-            {
-              type: "text",
-              text: lines.join("\n") || "No running or recent sessions.",
-            },
-          ],
-          details: { status: "completed", sessions: [...running, ...finished] },
-        };
+          .toSorted(compareProcessSessionStartOrder)
+          .map((s) =>
+            Object.assign(
+              {
+                sessionId: s.id,
+                status: isConfirmedRequestedStop(s) ? "completed" : (s.terminalStatus ?? "running"),
+                startedAt: s.startedAt,
+                runtimeMs: (s.endedAt ?? Date.now()) - s.startedAt,
+                cwd: s.cwd,
+                command: s.command,
+                name: deriveSessionName(s.command),
+                tail: s.tail,
+                truncated: s.truncated,
+              },
+              s.endedAt !== undefined
+                ? {
+                    ...finishedSessionDetails(s.id, s),
+                    status: isConfirmedRequestedStop(s)
+                      ? "completed"
+                      : (s.terminalStatus ?? "running"),
+                    endedAt: s.endedAt,
+                  }
+                : Object.assign({ pid: s.pid ?? undefined }, describeRunningSession(s)),
+            ),
+          );
+        const lines = sessions.map((s) => {
+          const label = formatProcessListLabel(s.command);
+          const timeoutReason =
+            "exitReason" in s &&
+            (s.exitReason === "overall-timeout" || s.exitReason === "no-output-timeout")
+              ? s.exitReason
+              : undefined;
+          const timeoutMarker = timeoutReason ? ` [${timeoutReason}]` : "";
+          const stopMarker =
+            s.status === "completed" && "exitReason" in s && s.exitReason === "manual-cancel"
+              ? " [stopped by request]"
+              : "";
+          const marker = "waitingForInput" in s && s.waitingForInput ? " [input-wait]" : "";
+          const wakeMarker = "followUp" in s ? " [no exit wake]" : "";
+          return `${s.sessionId} ${s.status.padEnd(9)} ${
+            formatDurationCompact(s.runtimeMs) ?? "n/a"
+          }${timeoutMarker}${stopMarker}${marker}${wakeMarker} :: ${label}`;
+        });
+        const followUp = sessions.some((s) => "followUp" in s)
+          ? `\n\n${EXEC_MANUAL_COLLECTION_FOLLOW_UP}`
+          : "";
+        return textResult((lines.join("\n") || "No running or recent sessions.") + followUp, {
+          status: "completed",
+          sessions,
+        });
       }
 
       if (!params.sessionId) {
-        return {
-          content: [{ type: "text", text: "sessionId is required for this action." }],
-          details: { status: "failed" },
-        };
+        return failText("sessionId is required for this action.");
       }
 
-      const session = getSession(params.sessionId);
-      const finished = getFinishedSession(params.sessionId);
+      const sessionId = params.sessionId;
+      let session = getSession(sessionId);
+      let finished = getFinishedSession(sessionId);
+      const assertSelectedCurrent = (record: ProcessSession) => {
+        if (
+          (getSession(record.id) ?? getFinishedSession(record.id)) !== record ||
+          !isInScope(record)
+        ) {
+          throw new Error(
+            "The selected process changed. Check its current status before trying again.",
+          );
+        }
+      };
+      const selected = session ?? finished;
+      if (!selected) {
+        resetPollRetrySuggestion(sessionId);
+        return failText(missingProcessMessage(sessionId));
+      }
+      if (selected.scopeKey && selected.agentId === defaults?.agentId && !isInScope(selected)) {
+        await scope.resolveAncestorScopes();
+        if (isInScope(selected)) {
+          assertSelectedCurrent(selected);
+        }
+      }
+      if (session && isInScope(session) && session.durable) {
+        await session.durable.observe();
+        assertSelectedCurrent(session);
+        session = getSession(sessionId);
+        finished = getFinishedSession(sessionId);
+      }
       const scopedSession = isInScope(session) ? session : undefined;
       const scopedFinished = isInScope(finished) ? finished : undefined;
 
+      const sessionControlError = (candidate: ProcessSession) =>
+        !candidate.backgrounded
+          ? `Session ${sessionId} is not backgrounded.`
+          : candidate.finalizing
+            ? `Session ${sessionId} is finalizing.`
+            : undefined;
+      const runningSessionResult = (
+        sessionLocal: ProcessSession,
+        text: string,
+      ): AgentToolResult<unknown> =>
+        textResult(text, {
+          status: "running",
+          sessionId,
+          name: deriveSessionName(sessionLocal.command),
+        });
+
       switch (params.action) {
         case "poll": {
+          const pollScope = currentPollScope();
           if (!scopedSession) {
             if (scopedFinished) {
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text:
-                      (scopedFinished.tail ||
-                        `(no output recorded${
-                          scopedFinished.truncated ? " — truncated to cap" : ""
-                        })`) +
-                      `\n\nProcess exited with ${
-                        scopedFinished.exitSignal
-                          ? `signal ${scopedFinished.exitSignal}`
-                          : `code ${scopedFinished.exitCode ?? 0}`
-                      }.`,
-                  },
-                ],
-                details: {
-                  status: scopedFinished.status === "completed" ? "completed" : "failed",
-                  sessionId: params.sessionId,
-                  exitCode: scopedFinished.exitCode ?? undefined,
-                  aggregated: scopedFinished.aggregated,
-                  name: deriveSessionName(scopedFinished.command),
-                },
-              };
+              assertCurrent();
+              return finishedPollResult(scopedFinished, pollScope, toolCallId, defaults);
             }
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `No session found for ${params.sessionId}`,
-                },
-              ],
-              details: { status: "failed" },
-            };
+            resetPollRetrySuggestion(sessionId);
+            return failText(missingProcessMessage(sessionId));
           }
           if (!scopedSession.backgrounded) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} is not backgrounded.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
+            return failText(`Session ${sessionId} is not backgrounded.`);
           }
-          const { stdout, stderr } = drainSession(scopedSession);
-          const exited = scopedSession.exited;
-          const exitCode = scopedSession.exitCode ?? 0;
-          const exitSignal = scopedSession.exitSignal ?? undefined;
-          if (exited) {
-            const status = exitCode === 0 && exitSignal == null ? "completed" : "failed";
-            markExited(
-              scopedSession,
-              scopedSession.exitCode ?? null,
-              scopedSession.exitSignal ?? null,
-              status,
-            );
+          const pollWaitMs = resolvePollWaitMs(params.timeout);
+          if (pollWaitMs > 0 && !scopedSession.exited) {
+            await waitForSessionPoll(scopedSession, pollWaitMs, signal);
+            if (signal?.reason instanceof ToolInterruptedByUser) {
+              return runningSessionResult(
+                scopedSession,
+                `Poll ended early for a new message. Background process ${sessionId} keeps running; use process poll to check it or process kill to stop it.`,
+              );
+            }
+            if (signal?.aborted) {
+              throw createAbortError(signal.reason);
+            }
           }
-          const status = exited
-            ? exitCode === 0 && exitSignal == null
-              ? "completed"
-              : "failed"
-            : "running";
-          const output = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n").trim();
-          return {
-            content: [
-              {
-                type: "text",
-                text:
-                  (output || "(no new output)") +
-                  (exited
-                    ? `\n\nProcess exited with ${
-                        exitSignal ? `signal ${exitSignal}` : `code ${exitCode}`
-                      }.`
-                    : "\n\nProcess still running."),
-              },
-            ],
-            details: {
-              status,
-              sessionId: params.sessionId,
-              exitCode: exited ? exitCode : undefined,
+          if (scopedSession.exited) {
+            if (scopedSession.endedAt !== undefined && isInScope(scopedSession)) {
+              return finishedPollResult(scopedSession, pollScope, toolCallId, defaults);
+            }
+            resetPollRetrySuggestion(sessionId);
+            return failText(missingProcessMessage(sessionId));
+          }
+          const delivery = prepareSessionPoll(scopedSession, pollScope);
+          const { output: unreadOutput, outputDropped } = delivery;
+          const output = unreadOutput.trim();
+          const aggregateOutputNote = renderExecDroppedOutputNote(scopedSession);
+          const retainedOutputNote = outputDropped
+            ? "[earlier output is omitted from this poll; use action=log with offset and limit to inspect retained output]\n\n"
+            : "";
+          const hasNewOutput = output.length > 0;
+          const poll = recordPollRetrySuggestion(sessionId, hasNewOutput);
+          const runtime = describeRunningSession(scopedSession);
+          const wakesThisSession =
+            !defaults?.scopeKey || scopedSession.scopeKey === defaults.scopeKey;
+          const exitWake =
+            hasNewOutput || !wakesThisSession ? undefined : describeExitWake(scopedSession);
+          const exitWakeHint = !exitWake
+            ? ""
+            : poll && poll.emptyPolls >= 2
+              ? ` Nothing new in ${poll.emptyPolls} polls in a row. ${exitWake} now instead of polling; further polls of this command return nothing new until it prints or exits.`
+              : ` ${exitWake} instead of polling.`;
+          const text =
+            aggregateOutputNote +
+            retainedOutputNote +
+            (output || "(no new output)") +
+            (buildInputWaitHint(runtime.waitingForInput) ||
+              `\n\nProcess still running.${exitWakeHint}`) +
+            (runtime.followUp ? `\n\n${runtime.followUp}` : "");
+          return attachInternalToolResultAcknowledgement(
+            textResult(text, {
+              status: "running",
+              sessionId,
+              output: text,
               aggregated: scopedSession.aggregated,
               name: deriveSessionName(scopedSession.command),
-            },
-          };
+              stdinWritable: runtime.stdinWritable,
+              waitingForInput: runtime.waitingForInput,
+              ...(poll ? { retryInMs: poll.retryInMs } : {}),
+            }),
+            () => delivery.acknowledge(),
+          );
         }
 
         case "log": {
-          if (scopedSession) {
-            if (!scopedSession.backgrounded) {
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: `Session ${params.sessionId} is not backgrounded.`,
-                  },
-                ],
-                details: { status: "failed" },
-              };
-            }
-            const { slice, totalLines, totalChars } = sliceLogLines(
-              scopedSession.aggregated,
-              params.offset,
-              params.limit,
-            );
-            return {
-              content: [{ type: "text", text: slice || "(no output yet)" }],
-              details: {
-                status: scopedSession.exited ? "completed" : "running",
-                sessionId: params.sessionId,
-                total: totalLines,
-                totalLines,
-                totalChars,
-                truncated: scopedSession.truncated,
-                name: deriveSessionName(scopedSession.command),
-              },
-            };
+          assertCurrent();
+          const record = scopedSession ?? scopedFinished;
+          if (!record) {
+            return failText(missingProcessMessage(sessionId));
           }
-          if (scopedFinished) {
-            const { slice, totalLines, totalChars } = sliceLogLines(
-              scopedFinished.aggregated,
-              params.offset,
-              params.limit,
-            );
-            const status = scopedFinished.status === "completed" ? "completed" : "failed";
-            return {
-              content: [{ type: "text", text: slice || "(no output recorded)" }],
-              details: {
-                status,
-                sessionId: params.sessionId,
-                total: totalLines,
-                totalLines,
-                totalChars,
-                truncated: scopedFinished.truncated,
-                exitCode: scopedFinished.exitCode ?? undefined,
-                exitSignal: scopedFinished.exitSignal ?? undefined,
-                name: deriveSessionName(scopedFinished.command),
-              },
-            };
+          if (scopedSession && !scopedSession.backgrounded) {
+            return failText(`Session ${sessionId} is not backgrounded.`);
           }
-          return {
-            content: [
-              {
-                type: "text",
-                text: `No session found for ${params.sessionId}`,
-              },
-            ],
-            details: { status: "failed" },
-          };
+          const window = resolveLogSliceWindow(params.offset, params.limit);
+          const { slice, totalLines, totalChars } = sliceLogLines(
+            record.aggregated,
+            window.effectiveOffset,
+            window.effectiveLimit,
+          );
+          const runtime = scopedSession ? describeRunningSession(scopedSession) : undefined;
+          const ended = record.exited && record.endedAt !== undefined;
+          const emptyLog = scopedSession ? "(no output yet)" : "(no output recorded)";
+          const text =
+            renderExecDroppedOutputNote(record) +
+            (totalLines > 0 ? slice : emptyLog) +
+            defaultTailNote(totalLines, window.usingDefaultTail) +
+            (ended ? `\n\n${finishedSessionText(record)}` : "");
+          const output = runtime
+            ? text +
+              buildInputWaitHint(runtime.waitingForInput) +
+              (runtime.followUp ? `\n\n${runtime.followUp}` : "")
+            : appendExecTimeoutRetryGuidance(text, record.exitReason);
+          const result = textResult(output, {
+            ...(runtime
+              ? {
+                  status: record.exited ? "completed" : "running",
+                  sessionId,
+                  name: deriveSessionName(record.command),
+                  stdinWritable: runtime.stdinWritable,
+                  waitingForInput: runtime.waitingForInput,
+                }
+              : finishedSessionDetails(sessionId, record)),
+            output,
+            total: totalLines,
+            totalLines,
+            totalChars,
+            truncated: record.truncated,
+          });
+          return ended
+            ? attachInternalToolResultAcknowledgement(result, () =>
+                acknowledgeNotifyOnExitFrom(record, defaults),
+              )
+            : result;
         }
 
-        case "write": {
+        case "write":
+        case "send-keys":
+        case "submit":
+        case "paste": {
+          assertCurrent();
+          const inputAction = params.action;
           if (!scopedSession) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `No active session found for ${params.sessionId}`,
-                },
-              ],
-              details: { status: "failed" },
-            };
+            return failText(
+              scopedFinished
+                ? `Session ${sessionId} is already finished.`
+                : missingProcessMessage(sessionId),
+            );
           }
-          if (!scopedSession.backgrounded) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} is not backgrounded.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
+          const controlError = sessionControlError(scopedSession);
+          if (controlError) {
+            return failText(controlError);
           }
-          const stdin = scopedSession.stdin ?? scopedSession.child?.stdin;
-          if (!stdin || stdin.destroyed) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} stdin is not writable.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
+          const stdin = scopedSession.stdin;
+          if (scopedSession.durable) {
+            return failText(
+              "This background command runs under the host service manager and has no interactive input. To send write/send-keys/submit/paste, start it with pty: true.",
+            );
           }
-          await new Promise<void>((resolve, reject) => {
-            stdin.write(params.data ?? "", (err) => {
-              if (err) {
-                reject(err);
-              } else {
-                resolve();
-              }
-            });
-          });
-          if (params.eof) {
+          if (!isWritableStdin(stdin)) {
+            return failText(`Session ${sessionId} stdin is not writable.`);
+          }
+          if (inputAction === "send-keys") {
+            const request = {
+              keys: params.keys,
+              hex: params.hex,
+              literal: params.literal,
+            };
+            if (
+              scopedSession.cursorKeyMode === "unknown" &&
+              scopedSession.totalOutputChars === 0 &&
+              hasCursorModeSensitiveKeys(request)
+            ) {
+              return failText(
+                `Session ${sessionId} cursor key mode is not known yet. Poll or log until startup output appears, then retry send-keys.`,
+              );
+            }
+            const cursorKeyMode =
+              scopedSession.cursorKeyMode === "unknown" ? undefined : scopedSession.cursorKeyMode;
+            const { data, warnings } = encodeKeySequence(
+              request,
+              cursorKeyMode,
+              stdin.terminalName,
+            );
+            if (data.length === 0) {
+              return failText("No key data provided.");
+            }
+            await writeProcessStdin(stdin, data);
+            resetPollRetrySuggestion(sessionId);
+            const text =
+              `Sent ${data.length} bytes to session ${sessionId}.` +
+              (warnings.length ? `\nWarnings:\n- ${warnings.join("\n- ")}` : "");
+            return runningSessionResult(scopedSession, text);
+          }
+          let payload = inputAction === "submit" ? "\r" : (params.data ?? "");
+          if (inputAction === "paste") {
+            const text = params.text ?? "";
+            const bracketed =
+              params.bracketed ??
+              (scopedSession.bracketedPasteEnabled !== undefined &&
+                (scopedSession.bracketedPasteEnabled || /\p{Cc}/u.test(text)));
+            payload = encodePaste(text, bracketed);
+            if (!payload) {
+              return failText("No paste text provided.");
+            }
+          }
+          await writeProcessStdin(stdin, payload);
+          resetPollRetrySuggestion(sessionId);
+          if (inputAction === "write" && params.eof) {
+            signal?.throwIfAborted();
             stdin.end();
           }
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Wrote ${(params.data ?? "").length} bytes to session ${params.sessionId}${
-                  params.eof ? " (stdin closed)" : ""
-                }.`,
-              },
-            ],
-            details: {
-              status: "running",
-              sessionId: params.sessionId,
-              name: scopedSession ? deriveSessionName(scopedSession.command) : undefined,
-            },
-          };
+          const text =
+            inputAction === "paste"
+              ? `Pasted ${params.text?.length ?? 0} chars to session ${sessionId}.`
+              : inputAction === "submit"
+                ? `Submitted session ${sessionId} (sent CR).`
+                : `Wrote ${Buffer.byteLength(params.data ?? "", "utf8")} bytes to session ${sessionId}${
+                    params.eof ? " (stdin closed)" : ""
+                  }.`;
+          return runningSessionResult(scopedSession, text);
         }
 
-        case "send-keys": {
-          if (!scopedSession) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `No active session found for ${params.sessionId}`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          if (!scopedSession.backgrounded) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} is not backgrounded.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          const stdin = scopedSession.stdin ?? scopedSession.child?.stdin;
-          if (!stdin || stdin.destroyed) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} stdin is not writable.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          const { data, warnings } = encodeKeySequence({
-            keys: params.keys,
-            hex: params.hex,
-            literal: params.literal,
-          });
-          if (!data) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: "No key data provided.",
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          await new Promise<void>((resolve, reject) => {
-            stdin.write(data, (err) => {
-              if (err) {
-                reject(err);
-              } else {
-                resolve();
-              }
-            });
-          });
-          return {
-            content: [
-              {
-                type: "text",
-                text:
-                  `Sent ${data.length} bytes to session ${params.sessionId}.` +
-                  (warnings.length ? `\nWarnings:\n- ${warnings.join("\n- ")}` : ""),
-              },
-            ],
-            details: {
-              status: "running",
-              sessionId: params.sessionId,
-              name: scopedSession ? deriveSessionName(scopedSession.command) : undefined,
-            },
-          };
-        }
-
-        case "submit": {
-          if (!scopedSession) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `No active session found for ${params.sessionId}`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          if (!scopedSession.backgrounded) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} is not backgrounded.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          const stdin = scopedSession.stdin ?? scopedSession.child?.stdin;
-          if (!stdin || stdin.destroyed) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} stdin is not writable.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          await new Promise<void>((resolve, reject) => {
-            stdin.write("\r", (err) => {
-              if (err) {
-                reject(err);
-              } else {
-                resolve();
-              }
-            });
-          });
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Submitted session ${params.sessionId} (sent CR).`,
-              },
-            ],
-            details: {
-              status: "running",
-              sessionId: params.sessionId,
-              name: scopedSession ? deriveSessionName(scopedSession.command) : undefined,
-            },
-          };
-        }
-
-        case "paste": {
-          if (!scopedSession) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `No active session found for ${params.sessionId}`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          if (!scopedSession.backgrounded) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} is not backgrounded.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          const stdin = scopedSession.stdin ?? scopedSession.child?.stdin;
-          if (!stdin || stdin.destroyed) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} stdin is not writable.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          const payload = encodePaste(params.text ?? "", params.bracketed !== false);
-          if (!payload) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: "No paste text provided.",
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          await new Promise<void>((resolve, reject) => {
-            stdin.write(payload, (err) => {
-              if (err) {
-                reject(err);
-              } else {
-                resolve();
-              }
-            });
-          });
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Pasted ${params.text?.length ?? 0} chars to session ${params.sessionId}.`,
-              },
-            ],
-            details: {
-              status: "running",
-              sessionId: params.sessionId,
-              name: scopedSession ? deriveSessionName(scopedSession.command) : undefined,
-            },
-          };
-        }
-
-        case "kill": {
-          if (!scopedSession) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `No active session found for ${params.sessionId}`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          if (!scopedSession.backgrounded) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Session ${params.sessionId} is not backgrounded.`,
-                },
-              ],
-              details: { status: "failed" },
-            };
-          }
-          killSession(scopedSession);
-          markExited(scopedSession, null, "SIGKILL", "failed");
-          return {
-            content: [{ type: "text", text: `Killed session ${params.sessionId}.` }],
-            details: {
-              status: "failed",
-              name: scopedSession ? deriveSessionName(scopedSession.command) : undefined,
-            },
-          };
-        }
-
-        case "clear": {
-          if (scopedFinished) {
-            deleteSession(params.sessionId);
-            return {
-              content: [{ type: "text", text: `Cleared session ${params.sessionId}.` }],
-              details: { status: "completed" },
-            };
-          }
-          return {
-            content: [
-              {
-                type: "text",
-                text: `No finished session found for ${params.sessionId}`,
-              },
-            ],
-            details: { status: "failed" },
-          };
-        }
-
+        case "kill":
+        case "clear":
         case "remove": {
+          assertCurrent();
           if (scopedSession) {
-            killSession(scopedSession);
-            markExited(scopedSession, null, "SIGKILL", "failed");
-            return {
-              content: [{ type: "text", text: `Removed session ${params.sessionId}.` }],
-              details: {
-                status: "failed",
-                name: scopedSession ? deriveSessionName(scopedSession.command) : undefined,
+            const controlError = sessionControlError(scopedSession);
+            if (controlError) {
+              return failText(controlError);
+            }
+            if (params.action === "clear") {
+              return failText(
+                `Session ${sessionId} is still running and cannot be cleared. Wait for it to finish, or use kill or remove to stop it.`,
+              );
+            }
+            const removing = params.action === "remove";
+            if (!cancelBackgroundExecSession(scopedSession.id)) {
+              return failText(
+                `Unable to ${removing ? "remove" : "terminate"} session ${sessionId}: no active supervisor cancellation handle. Use process poll to check whether it is already exiting.`,
+              );
+            }
+            assertSelectedCurrent(scopedSession);
+            if (removing) {
+              scopedSession.backgrounded = false;
+              deleteSession(sessionId);
+            }
+            resetPollRetrySuggestion(sessionId);
+            return textResult(
+              removing
+                ? `Removed session ${sessionId} from the process list. Termination was requested but is not yet confirmed.`
+                : `Termination requested for session ${sessionId}. Use process poll to confirm exit and cleanup before reporting it stopped.`,
+              {
+                status: "completed",
+                sessionId,
+                name: deriveSessionName(scopedSession.command),
+                cancellationRequested: true,
+                terminationConfirmed: false,
+                ...(!removing ? { followUp: { action: "poll", sessionId } } : {}),
               },
-            };
+            );
+          }
+          if (params.action === "kill") {
+            if (scopedFinished) {
+              return textResult(
+                appendExecTimeoutRetryGuidance(
+                  `Session ${sessionId} is already finished. ${finishedSessionText(scopedFinished)}`,
+                  scopedFinished.exitReason,
+                ),
+                finishedSessionDetails(sessionId, scopedFinished),
+              );
+            }
+            return failText(missingProcessMessage(sessionId));
           }
           if (scopedFinished) {
-            deleteSession(params.sessionId);
-            return {
-              content: [{ type: "text", text: `Removed session ${params.sessionId}.` }],
-              details: { status: "completed" },
-            };
+            resetPollRetrySuggestion(sessionId);
+            assertSelectedCurrent(scopedFinished);
+            deleteSession(sessionId);
+            return textResult(
+              `${params.action === "clear" ? "Cleared" : "Removed"} session ${sessionId}.`,
+              { status: "completed" },
+            );
           }
-          return {
-            content: [
-              {
-                type: "text",
-                text: `No session found for ${params.sessionId}`,
-              },
-            ],
-            details: { status: "failed" },
-          };
+          return failText(missingProcessMessage(sessionId));
         }
       }
 
-      return {
-        content: [{ type: "text", text: `Unknown action ${params.action as string}` }],
-        details: { status: "failed" },
-      };
+      return failText(`Unknown action ${params.action as string}`);
     },
   };
+  return tool;
 }
 
 export const processTool = createProcessTool();

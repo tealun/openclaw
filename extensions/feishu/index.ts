@@ -1,15 +1,42 @@
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
-import { emptyPluginConfigSchema } from "openclaw/plugin-sdk";
-import { feishuPlugin } from "./src/channel.js";
+import {
+  defineBundledChannelEntry,
+  loadBundledEntryExportSync,
+} from "openclaw/plugin-sdk/channel-entry-contract";
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk/channel-entry-contract";
+import { registerFeishuSubagentHooks } from "./subagent-hooks-api.js";
 
-const plugin = {
+export default defineBundledChannelEntry({
   id: "feishu",
   name: "Feishu",
-  description: "Feishu (Lark) channel plugin",
-  configSchema: emptyPluginConfigSchema(),
-  register(api: OpenClawPluginApi) {
-    api.registerChannel({ plugin: feishuPlugin });
+  description: "Feishu/Lark channel plugin",
+  importMetaUrl: import.meta.url,
+  plugin: {
+    specifier: "./channel-plugin-api.js",
+    exportName: "feishuPlugin",
   },
-};
-
-export default plugin;
+  secrets: {
+    specifier: "./secret-contract-api.js",
+    exportName: "channelSecrets",
+  },
+  runtime: {
+    specifier: "./runtime-api.js",
+    exportName: "setFeishuRuntime",
+  },
+  registerFull(api) {
+    registerFeishuSubagentHooks(api);
+    for (const exportName of [
+      "registerFeishuDocTools",
+      "registerFeishuChatTools",
+      "registerFeishuWikiTools",
+      "registerFeishuDriveTools",
+      "registerFeishuPermTools",
+      "registerFeishuBitableTools",
+    ]) {
+      const register = loadBundledEntryExportSync<(api: OpenClawPluginApi) => void>(
+        import.meta.url,
+        { specifier: "./api.js", exportName },
+      );
+      register(api);
+    }
+  },
+});

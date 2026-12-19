@@ -1,30 +1,66 @@
-import type { SessionScope } from "./types.js";
+import {
+  listAgentIds,
+  resolveAmbientOwnerAgentId,
+  tryResolveAmbientOwnerAgentId,
+} from "../../agents/agent-scope-config.js";
 import {
   buildAgentMainSessionKey,
-  DEFAULT_AGENT_ID,
   normalizeAgentId,
   normalizeMainKey,
   resolveAgentIdFromSessionKey,
 } from "../../routing/session-key.js";
-import { loadConfig } from "../config.js";
+import type { OpenClawConfig } from "../types.openclaw.js";
+import { resolveCanonicalMainSessionKey } from "./main-session-key.js";
+import { resolvePersistedSessionStoreOwnerForKey } from "./session-store-owner.js";
+import type { SessionScope } from "./types.js";
 
-export function resolveMainSessionKey(cfg?: {
-  session?: { scope?: SessionScope; mainKey?: string };
-  agents?: { list?: Array<{ id?: string; default?: boolean }> };
-}): string {
-  if (cfg?.session?.scope === "global") {
-    return "global";
-  }
-  const agents = cfg?.agents?.list ?? [];
-  const defaultAgentId =
-    agents.find((agent) => agent?.default)?.id ?? agents[0]?.id ?? DEFAULT_AGENT_ID;
-  const agentId = normalizeAgentId(defaultAgentId);
-  const mainKey = normalizeMainKey(cfg?.session?.mainKey);
-  return buildAgentMainSessionKey({ agentId, mainKey });
+const FALLBACK_DEFAULT_AGENT_ID = "main";
+export const SESSION_ROUTING_CHANGED_ERROR_REASON = "session-routing-changed";
+
+export function resolveMainSessionKey(cfg: OpenClawConfig): string {
+  return resolveCanonicalMainSessionKey({
+    agentId: resolveAmbientOwnerAgentId(cfg, undefined, {
+      surface: "main-session routing",
+      hint: "Pass an explicit agent/session key instead of the unscoped main alias.",
+    }),
+    mainKey: cfg.session?.mainKey,
+    sessionScope: cfg.session?.scope,
+  });
 }
 
-export function resolveMainSessionKeyFromConfig(): string {
-  return resolveMainSessionKey(loadConfig());
+export function resolveSystemMainSessionTarget(cfg: OpenClawConfig): {
+  agentId: string;
+  sessionKey: string;
+} {
+  const agentId = resolveAmbientOwnerAgentId(cfg);
+  return {
+    agentId,
+    sessionKey: resolveCanonicalMainSessionKey({
+      agentId,
+      mainKey: cfg.session?.mainKey,
+      sessionScope: cfg.session?.scope,
+    }),
+  };
+}
+
+export function resolveSystemMainSessionKey(cfg: OpenClawConfig): string {
+  return resolveSystemMainSessionTarget(cfg).sessionKey;
+}
+
+export function resolveSessionRoutingContract(cfg: OpenClawConfig): string {
+  const scope = cfg?.session?.scope ?? "per-sender";
+  const persistedOwner =
+    scope === "global"
+      ? resolvePersistedSessionStoreOwnerForKey(cfg, "global")
+      : ({ kind: "none" } as const);
+  const routingOwner =
+    persistedOwner.kind === "configured"
+      ? persistedOwner.agentId
+      : persistedOwner.kind === "retired"
+        ? `retired:${persistedOwner.agentId}`
+        : (tryResolveAmbientOwnerAgentId(cfg) ??
+          (cfg.agents?.ownership === "explicit" ? "unowned" : (listAgentIds(cfg)[0] ?? "main")));
+  return [scope, normalizeMainKey(cfg?.session?.mainKey), routingOwner].join("|");
 }
 
 export { resolveAgentIdFromSessionKey };
@@ -33,8 +69,10 @@ export function resolveAgentMainSessionKey(params: {
   cfg?: { session?: { mainKey?: string } };
   agentId: string;
 }): string {
-  const mainKey = normalizeMainKey(params.cfg?.session?.mainKey);
-  return buildAgentMainSessionKey({ agentId: params.agentId, mainKey });
+  return buildAgentMainSessionKey({
+    agentId: params.agentId,
+    mainKey: params.cfg?.session?.mainKey,
+  });
 }
 
 export function resolveExplicitAgentSessionKey(params: {
@@ -58,16 +96,32 @@ export function canonicalizeMainSessionAlias(params: {
     return raw;
   }
 
-  const agentId = normalizeAgentId(params.agentId);
   const mainKey = normalizeMainKey(params.cfg?.session?.mainKey);
+  if (
+    raw !== "main" &&
+    raw !== mainKey &&
+    !raw.endsWith(":main") &&
+    !(raw.endsWith(mainKey) && raw[raw.length - mainKey.length - 1] === ":")
+  ) {
+    return raw;
+  }
+  const agentId = normalizeAgentId(params.agentId);
   const agentMainSessionKey = buildAgentMainSessionKey({ agentId, mainKey });
-  const agentMainAliasKey = buildAgentMainSessionKey({
-    agentId,
+  const agentMainAliasKey = buildAgentMainSessionKey({ agentId, mainKey: "main" });
+
+  const legacyMainKey = buildAgentMainSessionKey({ agentId: FALLBACK_DEFAULT_AGENT_ID, mainKey });
+  const legacyMainAliasKey = buildAgentMainSessionKey({
+    agentId: FALLBACK_DEFAULT_AGENT_ID,
     mainKey: "main",
   });
 
   const isMainAlias =
-    raw === "main" || raw === mainKey || raw === agentMainSessionKey || raw === agentMainAliasKey;
+    raw === "main" ||
+    raw === mainKey ||
+    raw === agentMainSessionKey ||
+    raw === agentMainAliasKey ||
+    raw === legacyMainKey ||
+    raw === legacyMainAliasKey;
 
   if (params.cfg?.session?.scope === "global" && isMainAlias) {
     return "global";

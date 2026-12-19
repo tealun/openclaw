@@ -1,61 +1,14 @@
+import type { SessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
 import { z } from "zod";
-import type { CallMode } from "./config.js";
+import type { CallBrief } from "./call-brief-schema.js";
+import type { CallMode, VoiceCallConfig, VoiceCallTtsConfig } from "./config.js";
 
-// -----------------------------------------------------------------------------
-// Provider Identifiers
-// -----------------------------------------------------------------------------
-
-export const ProviderNameSchema = z.enum(["telnyx", "twilio", "plivo", "mock"]);
+const ProviderNameSchema = z.enum(["telnyx", "twilio", "plivo", "mock"]);
 export type ProviderName = z.infer<typeof ProviderNameSchema>;
 
-// -----------------------------------------------------------------------------
-// Core Call Identifiers
-// -----------------------------------------------------------------------------
-
-/** Internal call identifier (UUID) */
 export type CallId = string;
 
-/** Provider-specific call identifier */
-export type ProviderCallId = string;
-
-// -----------------------------------------------------------------------------
-// Call Lifecycle States
-// -----------------------------------------------------------------------------
-
-export const CallStateSchema = z.enum([
-  // Non-terminal states
-  "initiated",
-  "ringing",
-  "answered",
-  "active",
-  "speaking",
-  "listening",
-  // Terminal states
-  "completed",
-  "hangup-user",
-  "hangup-bot",
-  "timeout",
-  "error",
-  "failed",
-  "no-answer",
-  "busy",
-  "voicemail",
-]);
-export type CallState = z.infer<typeof CallStateSchema>;
-
-export const TerminalStates = new Set<CallState>([
-  "completed",
-  "hangup-user",
-  "hangup-bot",
-  "timeout",
-  "error",
-  "failed",
-  "no-answer",
-  "busy",
-  "voicemail",
-]);
-
-export const EndReasonSchema = z.enum([
+const EndReasonSchema = z.enum([
   "completed",
   "hangup-user",
   "hangup-bot",
@@ -68,82 +21,59 @@ export const EndReasonSchema = z.enum([
 ]);
 export type EndReason = z.infer<typeof EndReasonSchema>;
 
-// -----------------------------------------------------------------------------
-// Normalized Call Events
-// -----------------------------------------------------------------------------
-
-const BaseEventSchema = z.object({
-  id: z.string(),
-  callId: z.string(),
-  providerCallId: z.string().optional(),
-  timestamp: z.number(),
-  // Optional fields for inbound call detection
-  direction: z.enum(["inbound", "outbound"]).optional(),
-  from: z.string().optional(),
-  to: z.string().optional(),
-});
-
-export const NormalizedEventSchema = z.discriminatedUnion("type", [
-  BaseEventSchema.extend({
-    type: z.literal("call.initiated"),
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.ringing"),
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.answered"),
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.active"),
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.speaking"),
-    text: z.string(),
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.speech"),
-    transcript: z.string(),
-    isFinal: z.boolean(),
-    confidence: z.number().min(0).max(1).optional(),
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.silence"),
-    durationMs: z.number(),
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.dtmf"),
-    digits: z.string(),
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.ended"),
-    reason: EndReasonSchema,
-  }),
-  BaseEventSchema.extend({
-    type: z.literal("call.error"),
-    error: z.string(),
-    retryable: z.boolean().optional(),
-  }),
+const CallStateSchema = z.enum([
+  "initiated",
+  "ringing",
+  "answered",
+  "active",
+  "speaking",
+  "listening",
+  ...EndReasonSchema.options,
 ]);
-export type NormalizedEvent = z.infer<typeof NormalizedEventSchema>;
+export type CallState = z.infer<typeof CallStateSchema>;
 
-// -----------------------------------------------------------------------------
-// Call Direction
-// -----------------------------------------------------------------------------
+export const TerminalStates = new Set<CallState>(EndReasonSchema.options);
 
-export const CallDirectionSchema = z.enum(["outbound", "inbound"]);
-export type CallDirection = z.infer<typeof CallDirectionSchema>;
+export type NormalizedEvent = {
+  id: string;
+  dedupeKey?: string | undefined;
+  callId: string;
+  providerCallId?: string | undefined;
+  timestamp: number;
+  answeredBy?: string | undefined;
+  turnToken?: string | undefined;
+  direction?: "inbound" | "outbound" | undefined;
+  from?: string | undefined;
+  to?: string | undefined;
+} & (
+  | { type: "call.initiated" }
+  | { type: "call.ringing" }
+  | { type: "call.answered" }
+  | { type: "call.active" }
+  | { type: "call.speaking"; text: string }
+  | { type: "call.assistant-speech"; transcript: string }
+  | {
+      type: "call.speech";
+      transcript: string;
+      isFinal: boolean;
+      confidence?: number | undefined;
+    }
+  | { type: "call.silence"; durationMs: number }
+  | { type: "call.dtmf"; digits: string }
+  | { type: "call.amd"; answeredBy: string }
+  | { type: "call.ended"; reason: EndReason }
+  | { type: "call.error"; error: string; retryable?: boolean | undefined }
+  | { type: "call.media-failed"; error: string }
+);
 
-// -----------------------------------------------------------------------------
-// Call Record
-// -----------------------------------------------------------------------------
+const CallDirectionSchema = z.enum(["outbound", "inbound"]);
 
-export const TranscriptEntrySchema = z.object({
+const TranscriptEntrySchema = z.object({
   timestamp: z.number(),
   speaker: z.enum(["bot", "user"]),
   text: z.string(),
   isFinal: z.boolean().default(true),
 });
-export type TranscriptEntry = z.infer<typeof TranscriptEntrySchema>;
 
 export const CallRecordSchema = z.object({
   callId: z.string(),
@@ -154,6 +84,7 @@ export const CallRecordSchema = z.object({
   from: z.string(),
   to: z.string(),
   sessionKey: z.string().optional(),
+  agentId: z.string().optional(),
   startedAt: z.number(),
   answeredAt: z.number().optional(),
   endedAt: z.number().optional(),
@@ -164,13 +95,16 @@ export const CallRecordSchema = z.object({
 });
 export type CallRecord = z.infer<typeof CallRecordSchema>;
 
-// -----------------------------------------------------------------------------
-// Webhook Types
-// -----------------------------------------------------------------------------
-
 export type WebhookVerificationResult = {
   ok: boolean;
   reason?: string;
+  isReplay?: boolean;
+  verifiedRequestKey?: string;
+  releaseReplay?: () => void;
+};
+
+export type WebhookParseOptions = {
+  verifiedRequestKey?: string;
 };
 
 export type WebhookContext = {
@@ -182,6 +116,11 @@ export type WebhookContext = {
   remoteAddress?: string;
 };
 
+export type ToolHandlerContext = {
+  partialUserTranscript?: string;
+  abortSignal?: AbortSignal;
+};
+
 export type ProviderWebhookParseResult = {
   events: NormalizedEvent[];
   providerResponseBody?: string;
@@ -189,84 +128,77 @@ export type ProviderWebhookParseResult = {
   statusCode?: number;
 };
 
-// -----------------------------------------------------------------------------
-// Provider Method Types
-// -----------------------------------------------------------------------------
-
 export type InitiateCallInput = {
   callId: CallId;
   from: string;
   to: string;
   webhookUrl: string;
-  clientState?: Record<string, string>;
-  /** Inline TwiML to execute (skips webhook, used for notify mode) */
   inlineTwiml?: string;
+  preConnectTwiml?: string;
+  streamUrl?: string;
+  streamAuthToken?: string;
+  voicemail?: Omit<VoiceCallConfig["voicemail"], "holdOpeningMaxMs">;
 };
 
 export type InitiateCallResult = {
-  providerCallId: ProviderCallId;
+  providerCallId: string;
   status: "initiated" | "queued";
 };
 
-export type HangupCallInput = {
+type CallControlInput = {
   callId: CallId;
-  providerCallId: ProviderCallId;
+  providerCallId: string;
+};
+
+export type HangupCallInput = CallControlInput & {
   reason: EndReason;
 };
 
-export type PlayTtsInput = {
-  callId: CallId;
-  providerCallId: ProviderCallId;
+export type AnswerCallInput = CallControlInput & {
+  issueStream?: () => { streamUrl: string; streamAuthToken: string } | undefined;
+};
+
+export type PlayTtsInput = CallControlInput & {
   text: string;
   voice?: string;
+  tts?: VoiceCallTtsConfig;
   locale?: string;
+  listenAfterPlayback?: boolean;
+  turnToken?: string;
 };
 
-export type StartListeningInput = {
-  callId: CallId;
-  providerCallId: ProviderCallId;
+export type SendDtmfInput = CallControlInput & {
+  digits: string;
+};
+
+export type StartListeningInput = CallControlInput & {
   language?: string;
+  turnToken?: string;
 };
 
-export type StopListeningInput = {
-  callId: CallId;
-  providerCallId: ProviderCallId;
-};
+export type StopListeningInput = CallControlInput;
 
-// -----------------------------------------------------------------------------
-// Outbound Call Options
-// -----------------------------------------------------------------------------
+export type GetCallStatusInput = Pick<CallControlInput, "providerCallId">;
+
+export type GetCallStatusResult = {
+  status: string;
+  isTerminal: boolean;
+  isUnknown?: boolean;
+};
 
 export type OutboundCallOptions = {
-  /** Message to speak when call connects */
+  brief?: CallBrief;
   message?: string;
-  /** Call mode (overrides config default) */
   mode?: CallMode;
+  dtmfSequence?: string;
+  requesterSessionKey?: string;
+  /** The live call whose agent turn is placing this call. */
+  placingCallId?: string;
+  agentId?: string;
+  sessionCreation?: CallSessionCreation;
 };
 
-// -----------------------------------------------------------------------------
-// Tool Result Types
-// -----------------------------------------------------------------------------
-
-export type InitiateCallToolResult = {
-  success: boolean;
-  callId?: string;
-  status?: "initiated" | "queued" | "no-answer" | "busy" | "failed";
-  error?: string;
-};
-
-export type ContinueCallToolResult = {
-  success: boolean;
-  transcript?: string;
-  error?: string;
-};
-
-export type SpeakToUserToolResult = {
-  success: boolean;
-  error?: string;
-};
-
-export type EndCallToolResult = {
-  success: boolean;
-  error?: string;
+export type CallSessionCreation = {
+  actor?: SessionEntry["createdActor"];
+  sandbox: "required";
 };

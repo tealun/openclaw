@@ -1,135 +1,379 @@
-import type { FollowupRun } from "./types.js";
-import { defaultRuntime } from "../../../runtime.js";
+import { appendCurrentInboundContext } from "../../../agents/embedded-agent-runner/run/runtime-context-prompt.js";
+import { NO_REQUESTER_SENDER } from "../../../agents/requester-origin.js";
+import { compareChannelAdmissionParticipants } from "../../../channels/message-access/admission-evidence.js";
+import { runWithoutSessionActorStorage } from "../../../config/sessions/session-actor-storage-binding.js";
+import { racePromiseWithAbortSignal } from "../../../infra/abort-signal.js";
+import { isOperatorAuthorityUnavailable } from "../../../infra/operator-authority-error.js";
+import { GatewayDispatchUnavailableError } from "../../../infra/restart-recovery-errors.js";
+import { PluginInstanceUnavailableError } from "../../../plugins/plugin-instance-error.js";
 import {
-  buildCollectPrompt,
-  buildQueueSummaryPrompt,
-  hasCrossChannelItems,
-  waitForQueueDebounce,
-} from "../../../utils/queue-helpers.js";
-import { isRoutableChannel } from "../route-reply.js";
-import { FOLLOWUP_QUEUES } from "./state.js";
+  getGatewayRestartDrainSignal,
+  isGatewayRestartDrainError,
+  isGatewayRestartDraining,
+  runWithGatewayDetachedWorkContinuation,
+} from "../../../process/gateway-work-admission.js";
+import { defaultRuntime } from "../../../runtime.js";
+import type { ReplyOperation } from "../../../sessions/session-controller.contracts.js";
+import { deferSessionControllerClaimBeforeExecution } from "../../../sessions/session-controller.mailbox-claim.js";
+import { detachSessionControllerSummarySources } from "../../../sessions/session-controller.mailbox-cleanup.js";
+import { isSessionControllerSourceQueued } from "../../../sessions/session-controller.mailbox-source.js";
+import {
+  detachSessionControllerSources,
+  getExistingSessionControllerMailbox,
+  releaseSessionControllerClaim,
+  trackSessionControllerSourceWork,
+  type SessionControllerMailbox,
+  type SessionControllerMailboxClaim,
+} from "../../../sessions/session-controller.mailbox.js";
+import { runWithSessionControllerCleanup } from "../../../sessions/session-controller.owner-context.js";
+import {
+  getSessionControllerEntryForOperation,
+  type SessionControllerEntry,
+} from "../../../sessions/session-controller.state.js";
+import { AgentDatabaseExecutionAdmissionClosedError } from "../../../state/agent-database-admission-error.js";
+import { buildCollectPrompt } from "../../../utils/queue-helpers.js";
+import { bindCommandOwnerAuthority } from "../../command-owner-authority.js";
+import { attachAmbientOverflowContext, attachPendingGroupHistory } from "./ambient-context.js";
+import { collectRuntimeMetadata, resolveFollowupReplyDeliveryKey } from "./delivery-context.js";
+import { runOutsideAdmittedTurnScopes } from "./drain-admission-scope.js";
+import {
+  buildCollectTranscriptInput,
+  collectQueuedPromptMedia,
+  createAggregateCancellation,
+  createCollectUserTurnTranscriptRecorder,
+  renderCollectItem,
+  resolveAggregateOwner,
+  resolveOriginRoutingMetadata,
+} from "./envelope.js";
+import {
+  admitFollowupRunLifecycle,
+  completeFollowupRunLifecycle,
+  retireFollowupRunCancellation,
+  updateFollowupRetryHeartbeats,
+} from "./lifecycle.js";
+import { followupQueueSources, followupSourceRunners } from "./state.js";
+import { isFollowupRunAborted, type FollowupRun } from "./types.js";
+
+type AdmissionSessionRebind = { from: string; to: string };
+
+export function handoffCompletedSourceReply(operation: ReplyOperation, source: FollowupRun): void {
+  const mailbox = getSessionControllerEntryForOperation(operation).mailbox;
+  const next = mailbox?.entries.find(
+    (input) =>
+      !input.claim &&
+      isSessionControllerSourceQueued(input) &&
+      !input.retirementRequested &&
+      !input.abortSignal.aborted,
+  )?.source;
+  if (
+    operation.result ||
+    operation.abortSignal.aborted ||
+    !next ||
+    (next.admissionSessionId ?? next.run.sessionId) !== operation.sessionId ||
+    next.currentInboundEventKind === "room_event" ||
+    next.run.sourceReplyDeliveryMode !== "message_tool_only" ||
+    next.originatingChatId !== source.originatingChatId ||
+    resolveFollowupReplyDeliveryKey(next) !== resolveFollowupReplyDeliveryKey(source)
+  ) {
+    return;
+  }
+  next.currentInboundContext = appendCurrentInboundContext(next.currentInboundContext, [
+    {
+      kind: "runtime-instruction",
+      text: "The immediately preceding turn already delivered its final user-visible reply via the message tool. Treat the current queued content as a fresh request; do not replay that answer merely to finish the preceding turn. Answer the new request normally, including explicit requests to repeat or discuss the prior reply.",
+    },
+  ]);
+}
+
+function resolveCollectedRun(items: readonly FollowupRun[], source: FollowupRun["run"]) {
+  const participantComparison = compareChannelAdmissionParticipants(
+    items.map((item) => item.channelAdmissionEvidence),
+  );
+  if (
+    participantComparison === "same" ||
+    !items.every(
+      (item) => compareChannelAdmissionParticipants([item.channelAdmissionEvidence]) === "same",
+    )
+  ) {
+    return source;
+  }
+  const collected = {
+    ...source,
+    ...NO_REQUESTER_SENDER,
+    mcpRequesterProfileId: undefined,
+    senderIsOwner: false,
+    traceAuthorized: false,
+    ownerNumbers: [],
+    requesterOrigin: source.requesterOrigin
+      ? { ...source.requesterOrigin, ...NO_REQUESTER_SENDER }
+      : undefined,
+  };
+  bindCommandOwnerAuthority(collected, { isCurrent: () => false });
+  return collected;
+}
+
+async function executeClaim(
+  claim: SessionControllerMailboxClaim,
+  execute: (run: FollowupRun) => Promise<void>,
+  admissionSessionRebind?: AdmissionSessionRebind,
+): Promise<void> {
+  const queue = claim.mailbox;
+  const generation = queue.abortController;
+  const sources = [...claim.sources];
+  const source = sources.at(-1);
+  if (!source) {
+    releaseSessionControllerClaim(claim);
+    return;
+  }
+  const cancellation = createAggregateCancellation(sources);
+  const aggregateOwner = resolveAggregateOwner(sources);
+  const adopt = async () => {
+    detachSessionControllerSources(sources);
+    const admissions = sources.map((item) => admitFollowupRunLifecycle(item));
+    try {
+      await Promise.all(admissions);
+    } catch (error) {
+      await Promise.allSettled(admissions);
+      throw error;
+    }
+    cancellation.admit();
+    for (const item of sources) {
+      if (item !== aggregateOwner) {
+        retireFollowupRunCancellation(item);
+      }
+    }
+  };
+  for (const item of sources) {
+    attachPendingGroupHistory(item);
+    attachAmbientOverflowContext(item);
+  }
+  const settleSources = async (outcome?: "consumed") => {
+    for (const item of sources) {
+      completeFollowupRunLifecycle(item, outcome);
+    }
+    await Promise.all(sources.flatMap((item) => item.controllerInput?.custody.settling ?? []));
+  };
+  let run = source;
+  if (sources.length > 1) {
+    run = {
+      ...source,
+      ...resolveOriginRoutingMetadata(sources),
+      ...collectRuntimeMetadata(sources, cancellation.signal),
+      ...collectQueuedPromptMedia(sources),
+      prompt: buildCollectPrompt({
+        title: "[Queued messages while agent was busy]",
+        items: sources,
+        renderItem: renderCollectItem,
+      }),
+      transcriptPrompt: buildCollectTranscriptInput(sources).text,
+      userTurnTranscriptRecorder: createCollectUserTurnTranscriptRecorder(sources),
+      run: resolveCollectedRun(sources, source.run),
+      controllerInput: source.controllerInput,
+      controllerClaim: claim,
+      turnAdoptionLifecycle: {
+        abortSignal: aggregateOwner?.turnAdoptionLifecycle?.abortSignal,
+        admission: "cancel-only",
+        cronCreatorAuthorityUnavailable: sources.find(
+          (item) => item.turnAdoptionLifecycle?.cronCreatorAuthorityUnavailable,
+        )?.turnAdoptionLifecycle?.cronCreatorAuthorityUnavailable,
+        onAdopted: adopt,
+        onAbandoned: () => settleSources(),
+        onSettled: () => settleSources("consumed"),
+      },
+    };
+  }
+  let adoptionRefused = false;
+  let waitForFreshKick = false;
+  let pluginUnavailable = false;
+  let executionFailed = false;
+  try {
+    if (admissionSessionRebind && run.run.sessionId === admissionSessionRebind.from) {
+      run = { ...run, admissionSessionId: admissionSessionRebind.to };
+    }
+    const runFollowup =
+      (source.controllerInput && followupSourceRunners.get(source.controllerInput)) ?? execute;
+    await runFollowup(run);
+  } catch (error) {
+    executionFailed = true;
+    if (claim.retryBeforeExecution && error instanceof PluginInstanceUnavailableError) {
+      pluginUnavailable = !error.replacement;
+      if (error.replacement) {
+        const signal = AbortSignal.any([
+          claim.abortController.signal,
+          generation.signal,
+          getGatewayRestartDrainSignal(),
+          ...(cancellation.signal ? [cancellation.signal] : []),
+        ]);
+        try {
+          await racePromiseWithAbortSignal(error.replacement, signal);
+        } catch (waitError) {
+          if (!signal.aborted) {
+            throw waitError;
+          }
+        }
+      }
+    }
+    updateFollowupRetryHeartbeats(error, sources);
+    adoptionRefused = sources.some((item) => {
+      const custody = item.controllerInput?.custody;
+      return (
+        custody && !custody.adopted && custody.failure !== undefined && custody.failure === error
+      );
+    });
+    if (adoptionRefused) {
+      deferSessionControllerClaimBeforeExecution(claim);
+    }
+    waitForFreshKick =
+      claim.retryBeforeExecution === true &&
+      (error instanceof AgentDatabaseExecutionAdmissionClosedError ||
+        isOperatorAuthorityUnavailable(error) ||
+        (error instanceof GatewayDispatchUnavailableError && error.retryable));
+    defaultRuntime.error?.("mailbox execution failed for " + queue.key + ": " + String(error));
+  } finally {
+    const preparationRefused = claim.retryBeforeExecution === true;
+    if (preparationRefused && !pluginUnavailable && !waitForFreshKick) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 250).unref?.();
+      });
+    }
+    const retrySources =
+      claim.retryBeforeExecution && !pluginUnavailable
+        ? sources.filter(
+            (item) =>
+              !isFollowupRunAborted(item) &&
+              !item.controllerInput?.retirementRequested &&
+              (!adoptionRefused || !item.controllerInput?.custody.adopted) &&
+              !item.controllerInput?.custody.completed,
+          )
+        : [];
+    if (!retrySources.length) {
+      claim.retryBeforeExecution = false;
+    }
+    const consumed = sources.filter((item) => !retrySources.includes(item));
+    detachSessionControllerSources(consumed);
+    detachSessionControllerSummarySources(queue, (item) => consumed.includes(item));
+    for (const item of retrySources) {
+      item.controllerInput!.payload = claim.summary ? "summary" : "ready";
+    }
+    if (retrySources.length) {
+      queue.lastEnqueuedAt = performance.now();
+    }
+    for (const item of sources) {
+      if (retrySources.includes(item)) {
+        continue;
+      }
+      try {
+        completeFollowupRunLifecycle(
+          item,
+          preparationRefused || (executionFailed && item.turnAdoptionLifecycle)
+            ? undefined
+            : "consumed",
+        );
+      } catch (error) {
+        defaultRuntime.error?.("mailbox custody settlement failed: " + String(error));
+      }
+    }
+    cancellation.dispose();
+    if (!waitForFreshKick && queue.abortController === generation) {
+      queue.dispatchEnabled = true;
+    }
+    releaseSessionControllerClaim(claim);
+  }
+}
+export function rememberFollowupDrainCallback(
+  key: string,
+  runFollowup: (run: FollowupRun) => Promise<void>,
+  captured?: SessionControllerMailbox,
+  admissionSessionRebind?: AdmissionSessionRebind,
+): void {
+  const mailbox = captured ?? getExistingSessionControllerMailbox(key);
+  if (!mailbox) {
+    return;
+  }
+  mailbox.dispatch = async (claim) => {
+    if (isGatewayRestartDraining() && deferSessionControllerClaimBeforeExecution(claim)) {
+      mailbox.dispatchEnabled = false;
+      releaseSessionControllerClaim(claim);
+      return;
+    }
+    let entered = false;
+    try {
+      await runWithGatewayDetachedWorkContinuation(
+        () =>
+          runOutsideAdmittedTurnScopes(() => {
+            entered = true;
+            mailbox.dispatchEnabled = false;
+            return runWithSessionControllerCleanup(() =>
+              runWithoutSessionActorStorage(() =>
+                executeClaim(claim, runFollowup, admissionSessionRebind),
+              ),
+            );
+          }),
+        "session:mailbox-turn",
+      );
+    } catch (error) {
+      if (
+        !entered &&
+        isGatewayRestartDrainError(error) &&
+        !getGatewayRestartDrainSignal().aborted &&
+        deferSessionControllerClaimBeforeExecution(claim)
+      ) {
+        mailbox.dispatchEnabled = false;
+        releaseSessionControllerClaim(claim);
+        return;
+      }
+      defaultRuntime.error?.("mailbox root admission failed: " + String(error));
+      for (const source of claim.sources) {
+        completeFollowupRunLifecycle(source);
+      }
+      detachSessionControllerSources(claim.sources);
+      detachSessionControllerSummarySources(mailbox, (item) => claim.sources.includes(item));
+      releaseSessionControllerClaim(claim);
+    }
+  };
+}
 
 export function scheduleFollowupDrain(
   key: string,
   runFollowup: (run: FollowupRun) => Promise<void>,
+  owner?: SessionControllerEntry,
+  admissionSessionRebind?: AdmissionSessionRebind,
 ): void {
-  const queue = FOLLOWUP_QUEUES.get(key);
-  if (!queue || queue.draining) {
+  const mailbox = owner ? owner.mailbox : getExistingSessionControllerMailbox(key);
+  if (!mailbox) {
     return;
   }
-  queue.draining = true;
-  void (async () => {
-    try {
-      let forceIndividualCollect = false;
-      while (queue.items.length > 0 || queue.droppedCount > 0) {
-        await waitForQueueDebounce(queue);
-        if (queue.mode === "collect") {
-          // Once the batch is mixed, never collect again within this drain.
-          // Prevents “collect after shift” collapsing different targets.
-          //
-          // Debug: `pnpm test src/auto-reply/reply/queue.collect-routing.test.ts`
-          if (forceIndividualCollect) {
-            const next = queue.items.shift();
-            if (!next) {
-              break;
-            }
-            await runFollowup(next);
-            continue;
-          }
+  rememberFollowupDrainCallback(key, runFollowup, mailbox, admissionSessionRebind);
+  mailbox.dispatchEnabled = true;
+  mailbox.wake();
+}
 
-          // Check if messages span multiple channels.
-          // If so, process individually to preserve per-message routing.
-          const isCrossChannel = hasCrossChannelItems(queue.items, (item) => {
-            const channel = item.originatingChannel;
-            const to = item.originatingTo;
-            const accountId = item.originatingAccountId;
-            const threadId = item.originatingThreadId;
-            if (!channel && !to && !accountId && typeof threadId !== "number") {
-              return {};
-            }
-            if (!isRoutableChannel(channel) || !to) {
-              return { cross: true };
-            }
-            const threadKey = typeof threadId === "number" ? String(threadId) : "";
-            return {
-              key: [channel, to, accountId || "", threadKey].join("|"),
-            };
-          });
-
-          if (isCrossChannel) {
-            forceIndividualCollect = true;
-            const next = queue.items.shift();
-            if (!next) {
-              break;
-            }
-            await runFollowup(next);
-            continue;
-          }
-
-          const items = queue.items.splice(0, queue.items.length);
-          const summary = buildQueueSummaryPrompt({ state: queue, noun: "message" });
-          const run = items.at(-1)?.run ?? queue.lastRun;
-          if (!run) {
-            break;
-          }
-
-          // Preserve originating channel from items when collecting same-channel.
-          const originatingChannel = items.find((i) => i.originatingChannel)?.originatingChannel;
-          const originatingTo = items.find((i) => i.originatingTo)?.originatingTo;
-          const originatingAccountId = items.find(
-            (i) => i.originatingAccountId,
-          )?.originatingAccountId;
-          const originatingThreadId = items.find(
-            (i) => typeof i.originatingThreadId === "number",
-          )?.originatingThreadId;
-
-          const prompt = buildCollectPrompt({
-            title: "[Queued messages while agent was busy]",
-            items,
-            summary,
-            renderItem: (item, idx) => `---\nQueued #${idx + 1}\n${item.prompt}`.trim(),
-          });
-          await runFollowup({
-            prompt,
-            run,
-            enqueuedAt: Date.now(),
-            originatingChannel,
-            originatingTo,
-            originatingAccountId,
-            originatingThreadId,
-          });
-          continue;
-        }
-
-        const summaryPrompt = buildQueueSummaryPrompt({ state: queue, noun: "message" });
-        if (summaryPrompt) {
-          const run = queue.lastRun;
-          if (!run) {
-            break;
-          }
-          await runFollowup({
-            prompt: summaryPrompt,
-            run,
-            enqueuedAt: Date.now(),
-          });
-          continue;
-        }
-
-        const next = queue.items.shift();
-        if (!next) {
-          break;
-        }
-        await runFollowup(next);
-      }
-    } catch (err) {
-      defaultRuntime.error?.(`followup queue drain failed for ${key}: ${String(err)}`);
-    } finally {
-      queue.draining = false;
-      if (queue.items.length === 0 && queue.droppedCount === 0) {
-        FOLLOWUP_QUEUES.delete(key);
-      } else {
-        scheduleFollowupDrain(key, runFollowup);
-      }
+export async function dropAbortedFollowups(
+  queue: SessionControllerMailbox,
+  runFollowup: (run: FollowupRun) => Promise<void>,
+): Promise<number> {
+  const sources = [...new Set(followupQueueSources(queue))].filter(
+    (source) =>
+      isFollowupRunAborted(source) &&
+      source.controllerInput?.phase !== "injecting" &&
+      !queue.inFlight.has(source),
+  );
+  detachSessionControllerSources(sources);
+  detachSessionControllerSummarySources(queue, (item) => sources.includes(item));
+  for (const source of sources) {
+    const execute =
+      (source.controllerInput && followupSourceRunners.get(source.controllerInput)) ?? runFollowup;
+    const presentation = Promise.resolve().then(() => execute(source));
+    if (source.controllerInput) {
+      trackSessionControllerSourceWork(source.controllerInput, presentation);
     }
-  })();
+    completeFollowupRunLifecycle(source);
+    try {
+      await presentation;
+    } catch (error) {
+      defaultRuntime.error?.("mailbox cancellation presentation failed: " + String(error));
+    }
+  }
+  queue.wake();
+  return sources.length;
 }

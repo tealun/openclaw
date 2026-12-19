@@ -1,3 +1,7 @@
+import type { MessageReceipt } from "openclaw/plugin-sdk/channel-outbound";
+import type { OutboundMediaAccess } from "openclaw/plugin-sdk/media-runtime";
+import type { CoreConfig } from "../../types.js";
+import { MATRIX_ANNOTATION_RELATION_TYPE, MATRIX_REACTION_EVENT_TYPE } from "../reaction-common.js";
 import type {
   DimensionalFileInfo,
   EncryptedFile,
@@ -6,9 +10,8 @@ import type {
   TextualMessageEventContent,
   TimedFileInfo,
   VideoFileInfo,
-} from "@vector-im/matrix-bot-sdk";
+} from "../sdk.js";
 
-// Message types
 export const MsgType = {
   Text: "m.text",
   Image: "m.image",
@@ -18,27 +21,27 @@ export const MsgType = {
   Notice: "m.notice",
 } as const;
 
-// Relation types
 export const RelationType = {
-  Annotation: "m.annotation",
+  Annotation: MATRIX_ANNOTATION_RELATION_TYPE,
   Replace: "m.replace",
   Thread: "m.thread",
 } as const;
 
-// Event types
 export const EventType = {
   Direct: "m.direct",
-  Reaction: "m.reaction",
+  Reaction: MATRIX_REACTION_EVENT_TYPE,
   RoomMessage: "m.room.message",
 } as const;
 
+export const MATRIX_OPENCLAW_FINALIZED_PREVIEW_KEY = "com.openclaw.finalized_preview" as const;
+
 export type MatrixDirectAccountData = Record<string, string[]>;
 
-export type MatrixReplyRelation = {
+type MatrixReplyRelation = {
   "m.in_reply_to": { event_id: string };
 };
 
-export type MatrixThreadRelation = {
+type MatrixThreadRelation = {
   rel_type: typeof RelationType.Thread;
   event_id: string;
   is_falling_back?: boolean;
@@ -47,15 +50,11 @@ export type MatrixThreadRelation = {
 
 export type MatrixRelation = MatrixReplyRelation | MatrixThreadRelation;
 
-export type MatrixReplyMeta = {
+type MatrixReplyMeta = {
   "m.relates_to"?: MatrixRelation;
 };
 
-export type MatrixMediaInfo =
-  | FileWithThumbnailInfo
-  | DimensionalFileInfo
-  | TimedFileInfo
-  | VideoFileInfo;
+type MatrixMediaInfo = FileWithThumbnailInfo | DimensionalFileInfo | TimedFileInfo | VideoFileInfo;
 
 export type MatrixTextContent = TextualMessageEventContent & MatrixReplyMeta;
 
@@ -71,28 +70,35 @@ export type MatrixMediaContent = MessageEventContent &
 
 export type MatrixOutboundContent = MatrixTextContent | MatrixMediaContent;
 
-export type ReactionEventContent = {
-  "m.relates_to": {
-    rel_type: typeof RelationType.Annotation;
-    event_id: string;
-    key: string;
-  };
-};
-
 export type MatrixSendResult = {
   messageId: string;
   roomId: string;
+  primaryMessageId?: string;
+  receipt: MessageReceipt;
+  content: string;
 };
 
 export type MatrixSendOpts = {
-  client?: import("@vector-im/matrix-bot-sdk").MatrixClient;
+  cfg: CoreConfig;
+  client?: import("../sdk.js").MatrixClient;
   mediaUrl?: string;
+  mediaAccess?: OutboundMediaAccess;
+  mediaLocalRoots?: readonly string[];
+  mediaReadFile?: (filePath: string) => Promise<Buffer>;
   accountId?: string;
   replyToId?: string;
+  fallbackReplyToId?: string;
   threadId?: string | number | null;
   timeoutMs?: number;
-  /** Send audio as voice message (voice bubble) instead of audio file. Defaults to false. */
+  deliveryQueueId?: string;
+  deliveryPartIndex?: number;
+  deliveryPartCount?: number;
+  onPlatformSendDispatch?: () => Promise<void>;
+  assertDirectAdapterHandoff?: () => void;
+  signal?: AbortSignal;
+  extraContent?: MatrixExtraContentFields;
   audioAsVoice?: boolean;
+  onDeliveryResult?: (result: MatrixSendResult) => Promise<void> | void;
 };
 
 export type MatrixMediaMsgType =
@@ -101,9 +107,13 @@ export type MatrixMediaMsgType =
   | typeof MsgType.Video
   | typeof MsgType.File;
 
-export type MediaKind = "image" | "audio" | "video" | "document" | "unknown";
+export type MatrixTextMsgType = typeof MsgType.Text | typeof MsgType.Notice;
 
 export type MatrixFormattedContent = MessageEventContent & {
   format?: string;
   formatted_body?: string;
 };
+
+export type MatrixExtraContentFields = Record<string, unknown>;
+
+export const MSC4357_LIVE_KEY = "org.matrix.msc4357.live" as const;

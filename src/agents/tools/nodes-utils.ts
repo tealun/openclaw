@@ -1,177 +1,190 @@
+import crypto from "node:crypto";
+import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { getAgentToolAssistantTurnId } from "../../../packages/agent-core/src/tool-execution-context.js";
+import { SYSTEM_RUN_EXECUTION_CONTEXT_CAPABILITY } from "../../../packages/gateway-protocol/src/system-run-execution-context.js";
+import type { GatewayNodesConfig } from "../../config/types.gateway.js";
+import { parseNodeList } from "../../shared/node-list-parse.js";
+import type { NodeListNode } from "../../shared/node-list-types.js";
+import { resolveNodeFromNodeList, resolveNodeIdFromNodeList } from "../../shared/node-resolve.js";
+import { visibleNodes } from "../../shared/ssh-nodes.js";
 import { callGatewayTool, type GatewayCallOptions } from "./gateway.js";
 
-export type NodeListNode = {
-  nodeId: string;
-  displayName?: string;
-  platform?: string;
-  version?: string;
-  coreVersion?: string;
-  uiVersion?: string;
-  remoteIp?: string;
-  deviceFamily?: string;
-  modelIdentifier?: string;
-  caps?: string[];
-  commands?: string[];
-  permissions?: Record<string, boolean>;
-  paired?: boolean;
-  connected?: boolean;
-};
+export type { NodeListNode };
 
-type PendingRequest = {
-  requestId: string;
-  nodeId: string;
-  displayName?: string;
-  platform?: string;
-  version?: string;
-  coreVersion?: string;
-  uiVersion?: string;
-  remoteIp?: string;
-  isRepair?: boolean;
-  ts: number;
-};
-
-type PairedNode = {
-  nodeId: string;
-  token?: string;
-  displayName?: string;
-  platform?: string;
-  version?: string;
-  coreVersion?: string;
-  uiVersion?: string;
-  remoteIp?: string;
-  permissions?: Record<string, boolean>;
-  createdAtMs?: number;
-  approvedAtMs?: number;
-};
-
-type PairingList = {
-  pending: PendingRequest[];
-  paired: PairedNode[];
-};
-
-function parseNodeList(value: unknown): NodeListNode[] {
-  const obj = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-  return Array.isArray(obj.nodes) ? (obj.nodes as NodeListNode[]) : [];
-}
-
-function parsePairingList(value: unknown): PairingList {
-  const obj = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-  const pending = Array.isArray(obj.pending) ? (obj.pending as PendingRequest[]) : [];
-  const paired = Array.isArray(obj.paired) ? (obj.paired as PairedNode[]) : [];
-  return { pending, paired };
-}
-
-function normalizeNodeKey(value: string) {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+/, "")
-    .replace(/-+$/, "");
-}
-
-async function loadNodes(opts: GatewayCallOptions): Promise<NodeListNode[]> {
-  try {
-    const res = await callGatewayTool("node.list", opts, {});
-    return parseNodeList(res);
-  } catch {
-    const res = await callGatewayTool("node.pair.list", opts, {});
-    const { paired } = parsePairingList(res);
-    return paired.map((n) => ({
-      nodeId: n.nodeId,
-      displayName: n.displayName,
-      platform: n.platform,
-      remoteIp: n.remoteIp,
-    }));
+export function nodeToolIdempotencyKey(params: {
+  command: "computer.act" | "mobile.ui.act";
+  scope?: string;
+  toolCallId: string;
+  purpose?: "follow-up-observation";
+}): string {
+  const stableScope = params.scope?.trim();
+  const stableCallId = params.toolCallId.trim();
+  if (!stableScope || !stableCallId) {
+    return crypto.randomUUID();
   }
+  const parts = [stableScope, getAgentToolAssistantTurnId() ?? "", stableCallId, params.command];
+  if (params.purpose) {
+    parts.push(params.purpose);
+  }
+  const prefix = params.purpose ? "computer.observation" : params.command;
+  return `${prefix}:v2:${sha256Hex(JSON.stringify(parts))}`;
 }
 
-function pickDefaultNode(nodes: NodeListNode[]): NodeListNode | null {
-  const withCanvas = nodes.filter((n) =>
-    Array.isArray(n.caps) ? n.caps.includes("canvas") : true,
+type DefaultNodeFallback = "none" | "first";
+
+type DefaultNodeSelectionOptions = {
+  capability?: string;
+  fallback?: DefaultNodeFallback;
+  preferLocalMac?: boolean;
+};
+
+function isLocalMacNode(node: NodeListNode): boolean {
+  return (
+    normalizeOptionalLowercaseString(node.platform)?.startsWith("mac") === true &&
+    typeof node.nodeId === "string" &&
+    node.nodeId.startsWith("mac-")
   );
-  if (withCanvas.length === 0) {
+}
+
+function compareNewestTimestamp(a?: number, b?: number): number {
+  const aValue = Number.isFinite(a) ? (a ?? 0) : -1;
+  const bValue = Number.isFinite(b) ? (b ?? 0) : -1;
+  return bValue - aValue;
+}
+
+export function selectDefaultNodeFromList(
+  nodes: NodeListNode[],
+  options: DefaultNodeSelectionOptions = {},
+): NodeListNode | null {
+  const capability = options.capability?.trim();
+  const withCapability = capability
+    ? nodes.filter((n) => (Array.isArray(n.caps) ? n.caps.includes(capability) : true))
+    : nodes;
+  if (withCapability.length === 0) {
     return null;
   }
 
-  const connected = withCanvas.filter((n) => n.connected);
-  const candidates = connected.length > 0 ? connected : withCanvas;
+  const connected = withCapability.filter((n) => n.connected);
+  const candidates = connected.length > 0 ? connected : withCapability;
   if (candidates.length === 1) {
-    return candidates[0];
+    return candidates.at(0) ?? null;
   }
 
-  const local = candidates.filter(
-    (n) =>
-      n.platform?.toLowerCase().startsWith("mac") &&
-      typeof n.nodeId === "string" &&
-      n.nodeId.startsWith("mac-"),
-  );
-  if (local.length === 1) {
-    return local[0];
+  const preferLocalMac = options.preferLocalMac ?? true;
+  if (preferLocalMac) {
+    const local = candidates.filter(isLocalMacNode);
+    if (local.length === 1) {
+      return local.at(0) ?? null;
+    }
   }
 
-  return null;
+  const fallback = options.fallback ?? "none";
+  if (fallback === "none") {
+    return null;
+  }
+
+  const recencyField = connected.length > 0 ? "connectedAtMs" : "lastSeenAtMs";
+  return candidates.reduce<NodeListNode | null>((best, node) => {
+    const order = best
+      ? compareNewestTimestamp(node[recencyField], best[recencyField]) ||
+        node.nodeId.localeCompare(best.nodeId)
+      : -1;
+    return order < 0 ? node : best;
+  }, null);
 }
 
-export async function listNodes(opts: GatewayCallOptions): Promise<NodeListNode[]> {
-  return loadNodes(opts);
+function pickDefaultNode(nodes: NodeListNode[]): NodeListNode | null {
+  return selectDefaultNodeFromList(nodes, {
+    capability: "canvas",
+    fallback: "first",
+    preferLocalMac: true,
+  });
+}
+
+export async function listNodes(
+  opts: GatewayCallOptions,
+  signal?: AbortSignal,
+  ssh?: GatewayNodesConfig["ssh"],
+): Promise<NodeListNode[]> {
+  return visibleNodes(await readNodeCatalog(opts, signal), ssh);
+}
+
+export async function readNodeCatalog(
+  opts: GatewayCallOptions,
+  signal?: AbortSignal,
+): Promise<NodeListNode[]> {
+  let supportsContext = true;
+  const res = await callGatewayTool(
+    "node.list",
+    opts,
+    {},
+    {
+      signal,
+      onHelloOk: (hello) => {
+        supportsContext =
+          hello.features.capabilities?.includes(SYSTEM_RUN_EXECUTION_CONTEXT_CAPABILITY) === true;
+      },
+    },
+  );
+  const nodes = parseNodeList(res);
+  if (!supportsContext) {
+    for (const node of nodes) {
+      node.caps = node.caps?.filter((cap) => cap !== SYSTEM_RUN_EXECUTION_CONTEXT_CAPABILITY);
+    }
+  }
+  return nodes;
 }
 
 export function resolveNodeIdFromList(
   nodes: NodeListNode[],
   query?: string,
   allowDefault = false,
+  options: { allowCompactDisplayName?: boolean } = {},
 ): string {
-  const q = String(query ?? "").trim();
-  if (!q) {
-    if (allowDefault) {
-      const picked = pickDefaultNode(nodes);
-      if (picked) {
-        return picked.nodeId;
-      }
-    }
-    throw new Error("node required");
-  }
-
-  const qNorm = normalizeNodeKey(q);
-  const matches = nodes.filter((n) => {
-    if (n.nodeId === q) {
-      return true;
-    }
-    if (typeof n.remoteIp === "string" && n.remoteIp === q) {
-      return true;
-    }
-    const name = typeof n.displayName === "string" ? n.displayName : "";
-    if (name && normalizeNodeKey(name) === qNorm) {
-      return true;
-    }
-    if (q.length >= 6 && n.nodeId.startsWith(q)) {
-      return true;
-    }
-    return false;
+  return resolveNodeIdFromNodeList(nodes, query, {
+    allowDefault,
+    allowCompactDisplayName: options.allowCompactDisplayName,
+    pickDefaultNode,
   });
-
-  if (matches.length === 1) {
-    return matches[0].nodeId;
-  }
-  if (matches.length === 0) {
-    const known = nodes
-      .map((n) => n.displayName || n.remoteIp || n.nodeId)
-      .filter(Boolean)
-      .join(", ");
-    throw new Error(`unknown node: ${q}${known ? ` (known: ${known})` : ""}`);
-  }
-  throw new Error(
-    `ambiguous node: ${q} (matches: ${matches
-      .map((n) => n.displayName || n.remoteIp || n.nodeId)
-      .join(", ")})`,
-  );
 }
 
-export async function resolveNodeId(
+export async function resolveAgentNodeId(
   opts: GatewayCallOptions,
-  query?: string,
-  allowDefault = false,
+  query: string,
+  ssh?: GatewayNodesConfig["ssh"],
 ) {
-  const nodes = await loadNodes(opts);
-  return resolveNodeIdFromList(nodes, query, allowDefault);
+  return (await resolveAgentNode(opts, query, ssh)).nodeId;
+}
+
+export async function resolveAgentNode(
+  opts: GatewayCallOptions,
+  query: string,
+  ssh?: GatewayNodesConfig["ssh"],
+): Promise<NodeListNode> {
+  return resolveNodeFromNodeList(await listNodes(opts, undefined, ssh), query);
+}
+
+export async function invokeAgentNodeCommand(params: {
+  gatewayOpts: GatewayCallOptions;
+  nodeId: string;
+  command: string;
+  commandParams: Record<string, unknown>;
+  timeoutMs?: number;
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}): Promise<unknown> {
+  const raw = await callGatewayTool<{ payload: unknown }>(
+    "node.invoke",
+    params.gatewayOpts,
+    {
+      nodeId: params.nodeId,
+      command: params.command,
+      params: params.commandParams,
+      timeoutMs: params.timeoutMs,
+      idempotencyKey: params.idempotencyKey ?? crypto.randomUUID(),
+    },
+    { signal: params.signal },
+  );
+  return raw && typeof raw === "object" && Object.hasOwn(raw, "payload") ? raw.payload : raw;
 }

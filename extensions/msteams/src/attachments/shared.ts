@@ -1,35 +1,25 @@
-import type { MSTeamsAttachmentLike } from "./types.js";
+import { Buffer } from "node:buffer";
+import { responseWithRelease } from "openclaw/plugin-sdk/fetch-runtime";
+import {
+  buildHostnameAllowlistPolicyFromSuffixAllowlist as resolveMediaSsrfPolicy,
+  isHttpsUrlAllowedByHostnameSuffixAllowlist as isUrlAllowed,
+  normalizeHostnameSuffixAllowlist,
+} from "openclaw/plugin-sdk/ssrf-policy";
+import { fetchWithSsrFGuard, type LookupFn } from "openclaw/plugin-sdk/ssrf-runtime";
+import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  GRAPH_HOSTS,
+  isGraphHost,
+  resolveMSTeamsMediaAuthHosts,
+  SHAREPOINT_HOSTS,
+} from "../microsoft-hosts.js";
+import type { MSTeamsMonitorLogger } from "../monitor-types.js";
+import { MSTEAMS_REQUEST_TIMEOUT_MS } from "../request-timeout.js";
+import type { MSTeamsAccessTokenProvider } from "./types.js";
 
-type InlineImageCandidate =
-  | {
-      kind: "data";
-      data: Buffer;
-      contentType?: string;
-      placeholder: string;
-    }
-  | {
-      kind: "url";
-      url: string;
-      contentType?: string;
-      fileHint?: string;
-      placeholder: string;
-    };
-
-export const IMAGE_EXT_RE = /\.(avif|bmp|gif|heic|heif|jpe?g|png|tiff?|webp)$/i;
-
-export const IMG_SRC_RE = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
-export const ATTACHMENT_TAG_RE = /<attachment[^>]+id=["']([^"']+)["'][^>]*>/gi;
-
-export const DEFAULT_MEDIA_HOST_ALLOWLIST = [
-  "graph.microsoft.com",
-  "graph.microsoft.us",
-  "graph.microsoft.de",
-  "graph.microsoft.cn",
-  "sharepoint.com",
-  "sharepoint.us",
-  "sharepoint.de",
-  "sharepoint.cn",
-  "sharepoint-df.com",
+const DEFAULT_MEDIA_HOST_ALLOWLIST = [
+  ...GRAPH_HOSTS,
+  ...SHAREPOINT_HOSTS,
   "1drv.ms",
   "onedrive.com",
   "teams.microsoft.com",
@@ -37,255 +27,167 @@ export const DEFAULT_MEDIA_HOST_ALLOWLIST = [
   "statics.teams.cdn.office.net",
   "office.com",
   "office.net",
-  // Azure Media Services / Skype CDN for clipboard-pasted images
   "asm.skype.com",
   "ams.skype.com",
   "media.ams.skype.com",
-  // Bot Framework attachment URLs
   "trafficmanager.net",
+  "botframework.azure.cn",
   "blob.core.windows.net",
   "azureedge.net",
   "microsoft.com",
 ] as const;
 
-export const DEFAULT_MEDIA_AUTH_HOST_ALLOWLIST = [
-  "api.botframework.com",
-  "botframework.com",
-  "graph.microsoft.com",
-  "graph.microsoft.us",
-  "graph.microsoft.de",
-  "graph.microsoft.cn",
+const PUBLIC_MEDIA_AUTH_HOSTS = resolveMSTeamsMediaAuthHosts({
+  botScope: "https://api.botframework.com/.default",
+  graphScope: "https://graph.microsoft.com/.default",
+});
+
+export const PUBLIC_GRAPH_ORIGIN = "https://graph.microsoft.com";
+
+export function resolveGraphOrigin(tokenProvider?: MSTeamsAccessTokenProvider): string {
+  return tokenProvider?.graphOrigin ?? PUBLIC_GRAPH_ORIGIN;
+}
+
+const GRAPH_SHARED_LINK_HOST_SUFFIXES = [
+  ...SHAREPOINT_HOSTS.map((host) => `.${host}`),
+  "1drv.ms",
+  "onedrive.live.com",
+  "onedrive.com",
 ] as const;
 
-export const GRAPH_ROOT = "https://graph.microsoft.com/v1.0";
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-export function normalizeContentType(value: unknown): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed ? trimmed : undefined;
-}
-
-export function inferPlaceholder(params: {
-  contentType?: string;
-  fileName?: string;
-  fileType?: string;
-}): string {
-  const mime = params.contentType?.toLowerCase() ?? "";
-  const name = params.fileName?.toLowerCase() ?? "";
-  const fileType = params.fileType?.toLowerCase() ?? "";
-
-  const looksLikeImage =
-    mime.startsWith("image/") || IMAGE_EXT_RE.test(name) || IMAGE_EXT_RE.test(`x.${fileType}`);
-
-  return looksLikeImage ? "<media:image>" : "<media:document>";
-}
-
-export function isLikelyImageAttachment(att: MSTeamsAttachmentLike): boolean {
-  const contentType = normalizeContentType(att.contentType) ?? "";
-  const name = typeof att.name === "string" ? att.name : "";
-  if (contentType.startsWith("image/")) {
-    return true;
-  }
-  if (IMAGE_EXT_RE.test(name)) {
-    return true;
-  }
-
-  if (
-    contentType === "application/vnd.microsoft.teams.file.download.info" &&
-    isRecord(att.content)
-  ) {
-    const fileType = typeof att.content.fileType === "string" ? att.content.fileType : "";
-    if (fileType && IMAGE_EXT_RE.test(`x.${fileType}`)) {
-      return true;
-    }
-    const fileName = typeof att.content.fileName === "string" ? att.content.fileName : "";
-    if (fileName && IMAGE_EXT_RE.test(fileName)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-/**
- * Returns true if the attachment can be downloaded (any file type).
- * Used when downloading all files, not just images.
- */
-export function isDownloadableAttachment(att: MSTeamsAttachmentLike): boolean {
-  const contentType = normalizeContentType(att.contentType) ?? "";
-
-  // Teams file download info always has a downloadUrl
-  if (
-    contentType === "application/vnd.microsoft.teams.file.download.info" &&
-    isRecord(att.content) &&
-    typeof att.content.downloadUrl === "string"
-  ) {
-    return true;
-  }
-
-  // Any attachment with a contentUrl can be downloaded
-  if (typeof att.contentUrl === "string" && att.contentUrl.trim()) {
-    return true;
-  }
-
-  return false;
-}
-
-function isHtmlAttachment(att: MSTeamsAttachmentLike): boolean {
-  const contentType = normalizeContentType(att.contentType) ?? "";
-  return contentType.startsWith("text/html");
-}
-
-export function extractHtmlFromAttachment(att: MSTeamsAttachmentLike): string | undefined {
-  if (!isHtmlAttachment(att)) {
-    return undefined;
-  }
-  if (typeof att.content === "string") {
-    return att.content;
-  }
-  if (!isRecord(att.content)) {
-    return undefined;
-  }
-  const text =
-    typeof att.content.text === "string"
-      ? att.content.text
-      : typeof att.content.body === "string"
-        ? att.content.body
-        : typeof att.content.content === "string"
-          ? att.content.content
-          : undefined;
-  return text;
-}
-
-function decodeDataImage(src: string): InlineImageCandidate | null {
-  const match = /^data:(image\/[a-z0-9.+-]+)?(;base64)?,(.*)$/i.exec(src);
-  if (!match) {
-    return null;
-  }
-  const contentType = match[1]?.toLowerCase();
-  const isBase64 = Boolean(match[2]);
-  if (!isBase64) {
-    return null;
-  }
-  const payload = match[3] ?? "";
-  if (!payload) {
-    return null;
-  }
-  try {
-    const data = Buffer.from(payload, "base64");
-    return { kind: "data", data, contentType, placeholder: "<media:image>" };
-  } catch {
-    return null;
-  }
-}
-
-function fileHintFromUrl(src: string): string | undefined {
-  try {
-    const url = new URL(src);
-    const name = url.pathname.split("/").pop();
-    return name || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function extractInlineImageCandidates(
-  attachments: MSTeamsAttachmentLike[],
-): InlineImageCandidate[] {
-  const out: InlineImageCandidate[] = [];
-  for (const att of attachments) {
-    const html = extractHtmlFromAttachment(att);
-    if (!html) {
-      continue;
-    }
-    IMG_SRC_RE.lastIndex = 0;
-    let match: RegExpExecArray | null = IMG_SRC_RE.exec(html);
-    while (match) {
-      const src = match[1]?.trim();
-      if (src && !src.startsWith("cid:")) {
-        if (src.startsWith("data:")) {
-          const decoded = decodeDataImage(src);
-          if (decoded) {
-            out.push(decoded);
-          }
-        } else {
-          out.push({
-            kind: "url",
-            url: src,
-            fileHint: fileHintFromUrl(src),
-            placeholder: "<media:image>",
-          });
-        }
-      }
-      match = IMG_SRC_RE.exec(html);
-    }
-  }
-  return out;
-}
-
-export function safeHostForUrl(url: string): string {
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return "invalid-url";
-  }
-}
-
-function normalizeAllowHost(value: string): string {
-  const trimmed = value.trim().toLowerCase();
-  if (!trimmed) {
-    return "";
-  }
-  if (trimmed === "*") {
-    return "*";
-  }
-  return trimmed.replace(/^\*\.?/, "");
-}
-
-export function resolveAllowedHosts(input?: string[]): string[] {
-  if (!Array.isArray(input) || input.length === 0) {
-    return DEFAULT_MEDIA_HOST_ALLOWLIST.slice();
-  }
-  const normalized = input.map(normalizeAllowHost).filter(Boolean);
-  if (normalized.includes("*")) {
-    return ["*"];
-  }
-  return normalized;
-}
-
-export function resolveAuthAllowedHosts(input?: string[]): string[] {
-  if (!Array.isArray(input) || input.length === 0) {
-    return DEFAULT_MEDIA_AUTH_HOST_ALLOWLIST.slice();
-  }
-  const normalized = input.map(normalizeAllowHost).filter(Boolean);
-  if (normalized.includes("*")) {
-    return ["*"];
-  }
-  return normalized;
-}
-
-function isHostAllowed(host: string, allowlist: string[]): boolean {
-  if (allowlist.includes("*")) {
-    return true;
-  }
-  const normalized = host.toLowerCase();
-  return allowlist.some((entry) => normalized === entry || normalized.endsWith(`.${entry}`));
-}
-
-export function isUrlAllowed(url: string, allowlist: string[]): boolean {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:") {
-      return false;
-    }
-    return isHostAllowed(parsed.hostname, allowlist);
-  } catch {
+function isGraphSharedLinkUrl(url: string): boolean {
+  const parsed = URL.parse(url);
+  if (!parsed) {
     return false;
   }
+  const host = normalizeLowercaseStringOrEmpty(parsed.hostname);
+  if (parsed.protocol !== "https:" || !host) {
+    return false;
+  }
+  return GRAPH_SHARED_LINK_HOST_SUFFIXES.some(
+    (suffix) => host === suffix || host.endsWith(suffix.startsWith(".") ? suffix : `.${suffix}`),
+  );
+}
+
+export function encodeGraphShareId(url: string): string {
+  return `u!${Buffer.from(url, "utf8").toString("base64url")}`;
+}
+
+export function tryBuildGraphSharesUrlForSharedLink(
+  url: string,
+  graphOrigin: string,
+): string | undefined {
+  if (!isGraphSharedLinkUrl(url)) {
+    return undefined;
+  }
+  return `${graphOrigin}/v1.0/shares/${encodeGraphShareId(url)}/driveItem/content`;
+}
+
+const GRAPH_ATTACHMENT_PATH_PATTERNS = [
+  /^\/(?:v1\.0|beta)\/shares\/[^/]+\/driveItem\/content$/,
+  /^\/(?:v1\.0|beta)\/(?:chats\/[^/]+|teams\/[^/]+\/channels\/[^/]+)\/messages\/[^/]+(?:\/replies\/[^/]+)?\/hostedContents\/[^/]+\/\$value$/,
+];
+
+// Attachment and inline image URLs are written by the message sender. On Graph, the app token goes
+// only to the shapes Teams uses for message files: drive share content and message inline images.
+export function isGraphTokenAllowedForAttachmentUrl(url: string): boolean {
+  const parsed = URL.parse(url);
+  if (!parsed) {
+    return false;
+  }
+  const host = normalizeLowercaseStringOrEmpty(parsed.hostname);
+  if (!isGraphHost(host)) {
+    return true;
+  }
+  return GRAPH_ATTACHMENT_PATH_PATTERNS.some((pattern) => pattern.test(parsed.pathname));
+}
+
+export type MSTeamsAttachmentFetchPolicy = {
+  allowHosts: string[];
+  authAllowHosts: string[];
+};
+
+export type MSTeamsAttachmentDownloadLogger = Partial<
+  Pick<MSTeamsMonitorLogger, "debug" | "warn" | "error">
+>;
+
+function resolveRetainedAuthorizationRedirectHostnameAllowlist(
+  input?: string[],
+): string[] | undefined {
+  if (!input) {
+    return undefined;
+  }
+  if (input.includes("*")) {
+    return ["*"];
+  }
+  return resolveMediaSsrfPolicy(input)?.hostnameAllowlist;
+}
+
+export function resolveAttachmentFetchPolicy(params?: {
+  allowHosts?: string[];
+  authAllowHosts?: string[];
+  tokenProvider?: MSTeamsAccessTokenProvider;
+}): MSTeamsAttachmentFetchPolicy {
+  return {
+    allowHosts: normalizeHostnameSuffixAllowlist(params?.allowHosts, DEFAULT_MEDIA_HOST_ALLOWLIST),
+    authAllowHosts: normalizeHostnameSuffixAllowlist(
+      params?.authAllowHosts,
+      params?.tokenProvider?.mediaAuthHosts ?? PUBLIC_MEDIA_AUTH_HOSTS,
+    ),
+  };
+}
+
+export function applyAuthorizationHeaderForUrl(params: {
+  headers: Headers;
+  url: string;
+  authAllowHosts: string[];
+  bearerToken?: string;
+}): void {
+  if (params.bearerToken && isUrlAllowed(params.url, params.authAllowHosts)) {
+    params.headers.set("Authorization", `Bearer ${params.bearerToken}`);
+  } else {
+    params.headers.delete("Authorization");
+  }
+}
+
+const MAX_SAFE_REDIRECTS = 5;
+export async function safeFetchWithPolicy(params: {
+  url: string;
+  policy: MSTeamsAttachmentFetchPolicy;
+  resolveFn: (hostname: string) => Promise<{ address: string }>;
+  requestInit?: RequestInit;
+  timeoutMs?: number;
+}): Promise<Response> {
+  const { allowHosts, authAllowHosts } = params.policy;
+  const currentHeaders = new Headers(params.requestInit?.headers);
+  const currentUrl = params.url;
+
+  if (!isUrlAllowed(currentUrl, allowHosts)) {
+    throw new Error(`Initial download URL blocked: ${currentUrl}`);
+  }
+
+  if (currentHeaders.has("authorization") && !isUrlAllowed(currentUrl, authAllowHosts)) {
+    currentHeaders.delete("authorization");
+  }
+
+  const lookupFn: LookupFn = async (hostname) => {
+    const resolved = await params.resolveFn(hostname);
+    return [{ ...resolved, family: resolved.address.includes(":") ? 6 : 4 }];
+  };
+  const guarded = await fetchWithSsrFGuard({
+    url: currentUrl,
+    init: {
+      ...params.requestInit,
+      headers: currentHeaders,
+    },
+    maxRedirects: MAX_SAFE_REDIRECTS,
+    requireHttps: true,
+    policy: resolveMediaSsrfPolicy(allowHosts),
+    lookupFn,
+    retainAuthorizationRedirectHostnameAllowlist:
+      resolveRetainedAuthorizationRedirectHostnameAllowlist(authAllowHosts),
+    auditContext: "msteams.attachment",
+    timeoutMs: params.timeoutMs ?? MSTEAMS_REQUEST_TIMEOUT_MS,
+  });
+  return responseWithRelease(guarded.response, guarded.release);
 }

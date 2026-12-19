@@ -1,205 +1,97 @@
-import type { OpenClawConfig } from "../../config/config.js";
-import type { FinalizedMsgContext, MsgContext } from "../templating.js";
+import {
+  normalizeOptionalLowercaseString,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
 import { resolveSessionAgentId } from "../../agents/agent-scope.js";
-import { abortEmbeddedPiRun } from "../../agents/pi-embedded.js";
-import { listSubagentRunsForRequester } from "../../agents/subagent-registry.js";
-import {
-  resolveInternalSessionKey,
-  resolveMainSessionAlias,
-} from "../../agents/tools/sessions-helpers.js";
-import {
-  loadSessionStore,
-  resolveStorePath,
-  type SessionEntry,
-  updateSessionStore,
-} from "../../config/sessions.js";
-import { logVerbose } from "../../globals.js";
-import { parseAgentSessionKey } from "../../routing/session-key.js";
-import { resolveCommandAuthorization } from "../command-auth.js";
-import { normalizeCommandBody } from "../commands-registry.js";
-import { stripMentions, stripStructuralPrefixes } from "./mentions.js";
-import { clearSessionQueues } from "./queue.js";
+import type { SessionStopOutcome } from "../../sessions/session-controller.stop.js";
+import { isAbortRequestText } from "./abort-primitives.js";
+import type { AbortReplyOutcome, FastAbortRequestParams, FastAbortResult } from "./abort.types.js";
+import { stripMentions } from "./mentions.js";
 
-const ABORT_TRIGGERS = new Set(["stop", "esc", "abort", "wait", "exit", "interrupt"]);
-const ABORT_MEMORY = new Map<string, boolean>();
-
-export function isAbortTrigger(text?: string): boolean {
-  if (!text) {
-    return false;
-  }
-  const normalized = text.trim().toLowerCase();
-  return ABORT_TRIGGERS.has(normalized);
+export function resolveAbortReplyOutcome(
+  outcome: SessionStopOutcome,
+  channelCancelled = 0,
+): AbortReplyOutcome {
+  const aborted =
+    outcome.aborted || outcome.childCommandsCancelled || outcome.continuationRetired === true;
+  const dropped = Number.isInteger(channelCancelled) && channelCancelled > 0 ? channelCancelled : 0;
+  return {
+    aborted,
+    ...(outcome.alreadyFinalizing && !aborted ? { rejectionReason: "finalizing" as const } : {}),
+    ...(outcome.localModelMayStillBeFinishing ? { localModelMayStillBeFinishing: true } : {}),
+    queuedCancelled: outcome.queuedCancelled + dropped,
+    stoppedSubagents: outcome.childrenStopped,
+    failedSubagents: outcome.childFailures,
+  };
 }
 
-export function getAbortMemory(key: string): boolean | undefined {
-  return ABORT_MEMORY.get(key);
+export function formatAbortReplyText(outcome: AbortReplyOutcome): string {
+  const {
+    rejectionReason,
+    queuedCancelled = 0,
+    stoppedSubagents = 0,
+    failedSubagents = 0,
+  } = outcome;
+  const failureSuffix =
+    failedSubagents > 0
+      ? ` Cancellation was incomplete for ${failedSubagents} sub-agent${failedSubagents === 1 ? "" : "s"}. Retry /stop.`
+      : "";
+  const caveat =
+    outcome.localModelMayStillBeFinishing && !rejectionReason
+      ? " Cancellation requested; the local model may still be finishing."
+      : "";
+  const stopped = [
+    queuedCancelled > 0
+      ? `Cancelled ${queuedCancelled} queued message${queuedCancelled === 1 ? "" : "s"}.`
+      : "",
+    stoppedSubagents > 0
+      ? `Stopped ${stoppedSubagents} sub-agent${stoppedSubagents === 1 ? "" : "s"}.`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const base =
+    rejectionReason === "finalizing"
+      ? "Agent reply is already finalizing and can no longer be aborted."
+      : outcome.aborted
+        ? "⚙️ Agent was aborted."
+        : stopped || failureSuffix
+          ? "⚙️"
+          : "⚙️ Nothing was running.";
+  return `${base}${stopped ? ` ${stopped}` : ""}${failureSuffix}${caveat}`;
 }
 
-export function setAbortMemory(key: string, value: boolean): void {
-  ABORT_MEMORY.set(key, value);
-}
-
-export function formatAbortReplyText(stoppedSubagents?: number): string {
-  if (typeof stoppedSubagents !== "number" || stoppedSubagents <= 0) {
-    return "⚙️ Agent was aborted.";
-  }
-  const label = stoppedSubagents === 1 ? "sub-agent" : "sub-agents";
-  return `⚙️ Agent was aborted. Stopped ${stoppedSubagents} ${label}.`;
-}
-
-function resolveSessionEntryForKey(
-  store: Record<string, SessionEntry> | undefined,
-  sessionKey: string | undefined,
-) {
-  if (!store || !sessionKey) {
-    return {};
-  }
-  const direct = store[sessionKey];
-  if (direct) {
-    return { entry: direct, key: sessionKey };
-  }
-  return {};
-}
-
-function resolveAbortTargetKey(ctx: MsgContext): string | undefined {
-  const target = ctx.CommandTargetSessionKey?.trim();
-  if (target) {
-    return target;
-  }
-  const sessionKey = ctx.SessionKey?.trim();
-  return sessionKey || undefined;
-}
-
-function normalizeRequesterSessionKey(
-  cfg: OpenClawConfig,
-  key: string | undefined,
-): string | undefined {
-  const cleaned = key?.trim();
-  if (!cleaned) {
+function resolveFastAbortRequest(params: FastAbortRequestParams) {
+  const { ctx, cfg } = params;
+  const commandSessionKey =
+    normalizeOptionalString(ctx.SessionKey) ?? normalizeOptionalString(ctx.ParentSessionKey);
+  const targetKey = normalizeOptionalString(ctx.CommandTargetSessionKey) ?? commandSessionKey;
+  const resolveTargetAgentId = () =>
+    resolveSessionAgentId({
+      sessionKey: targetKey ?? ctx.SessionKey ?? "",
+      config: cfg,
+      fallbackAgentId: ctx.AgentId,
+    });
+  const raw = ctx.commandText;
+  const isGroup = normalizeOptionalLowercaseString(ctx.ChatType) === "group";
+  const stripped = isGroup ? stripMentions(raw, ctx, cfg, resolveTargetAgentId()) : raw;
+  if (!isAbortRequestText(stripped)) {
     return undefined;
   }
-  const { mainKey, alias } = resolveMainSessionAlias(cfg);
-  return resolveInternalSessionKey({ key: cleaned, alias, mainKey });
+
+  return { commandSessionKey, targetKey, resolveTargetAgentId };
 }
 
-export function stopSubagentsForRequester(params: {
-  cfg: OpenClawConfig;
-  requesterSessionKey?: string;
-}): { stopped: number } {
-  const requesterKey = normalizeRequesterSessionKey(params.cfg, params.requesterSessionKey);
-  if (!requesterKey) {
-    return { stopped: 0 };
-  }
-  const runs = listSubagentRunsForRequester(requesterKey);
-  if (runs.length === 0) {
-    return { stopped: 0 };
-  }
+export type PreparedFastAbortRequest = NonNullable<ReturnType<typeof resolveFastAbortRequest>>;
 
-  const storeCache = new Map<string, Record<string, SessionEntry>>();
-  const seenChildKeys = new Set<string>();
-  let stopped = 0;
-
-  for (const run of runs) {
-    if (run.endedAt) {
-      continue;
-    }
-    const childKey = run.childSessionKey?.trim();
-    if (!childKey || seenChildKeys.has(childKey)) {
-      continue;
-    }
-    seenChildKeys.add(childKey);
-
-    const cleared = clearSessionQueues([childKey]);
-    const parsed = parseAgentSessionKey(childKey);
-    const storePath = resolveStorePath(params.cfg.session?.store, { agentId: parsed?.agentId });
-    let store = storeCache.get(storePath);
-    if (!store) {
-      store = loadSessionStore(storePath);
-      storeCache.set(storePath, store);
-    }
-    const entry = store[childKey];
-    const sessionId = entry?.sessionId;
-    const aborted = sessionId ? abortEmbeddedPiRun(sessionId) : false;
-
-    if (aborted || cleared.followupCleared > 0 || cleared.laneCleared > 0) {
-      stopped += 1;
-    }
-  }
-
-  if (stopped > 0) {
-    logVerbose(`abort: stopped ${stopped} subagent run(s) for ${requesterKey}`);
-  }
-  return { stopped };
-}
-
-export async function tryFastAbortFromMessage(params: {
-  ctx: FinalizedMsgContext;
-  cfg: OpenClawConfig;
-}): Promise<{ handled: boolean; aborted: boolean; stoppedSubagents?: number }> {
-  const { ctx, cfg } = params;
-  const targetKey = resolveAbortTargetKey(ctx);
-  const agentId = resolveSessionAgentId({
-    sessionKey: targetKey ?? ctx.SessionKey ?? "",
-    config: cfg,
-  });
-  // Use RawBody/CommandBody for abort detection (clean message without structural context).
-  const raw = stripStructuralPrefixes(ctx.CommandBody ?? ctx.RawBody ?? ctx.Body ?? "");
-  const isGroup = ctx.ChatType?.trim().toLowerCase() === "group";
-  const stripped = isGroup ? stripMentions(raw, ctx, cfg, agentId) : raw;
-  const normalized = normalizeCommandBody(stripped);
-  const abortRequested = normalized === "/stop" || isAbortTrigger(stripped);
-  if (!abortRequested) {
+export async function tryFastAbortFromMessage(
+  params: FastAbortRequestParams,
+): Promise<FastAbortResult> {
+  const request = resolveFastAbortRequest(params);
+  if (!request) {
     return { handled: false, aborted: false };
   }
-
-  const commandAuthorized = ctx.CommandAuthorized;
-  const auth = resolveCommandAuthorization({
-    ctx,
-    cfg,
-    commandAuthorized,
-  });
-  if (!auth.isAuthorizedSender) {
-    return { handled: false, aborted: false };
-  }
-
-  const abortKey = targetKey ?? auth.from ?? auth.to;
-  const requesterSessionKey = targetKey ?? ctx.SessionKey ?? abortKey;
-
-  if (targetKey) {
-    const storePath = resolveStorePath(cfg.session?.store, { agentId });
-    const store = loadSessionStore(storePath);
-    const { entry, key } = resolveSessionEntryForKey(store, targetKey);
-    const sessionId = entry?.sessionId;
-    const aborted = sessionId ? abortEmbeddedPiRun(sessionId) : false;
-    const cleared = clearSessionQueues([key ?? targetKey, sessionId]);
-    if (cleared.followupCleared > 0 || cleared.laneCleared > 0) {
-      logVerbose(
-        `abort: cleared followups=${cleared.followupCleared} lane=${cleared.laneCleared} keys=${cleared.keys.join(",")}`,
-      );
-    }
-    if (entry && key) {
-      entry.abortedLastRun = true;
-      entry.updatedAt = Date.now();
-      store[key] = entry;
-      await updateSessionStore(storePath, (nextStore) => {
-        const nextEntry = nextStore[key] ?? entry;
-        if (!nextEntry) {
-          return;
-        }
-        nextEntry.abortedLastRun = true;
-        nextEntry.updatedAt = Date.now();
-        nextStore[key] = nextEntry;
-      });
-    } else if (abortKey) {
-      setAbortMemory(abortKey, true);
-    }
-    const { stopped } = stopSubagentsForRequester({ cfg, requesterSessionKey });
-    return { handled: true, aborted, stoppedSubagents: stopped };
-  }
-
-  if (abortKey) {
-    setAbortMemory(abortKey, true);
-  }
-  const { stopped } = stopSubagentsForRequester({ cfg, requesterSessionKey });
-  return { handled: true, aborted: false, stoppedSubagents: stopped };
+  params.onAbortRequest?.();
+  const { executeFastAbortRequest } = await import("./abort-operation.js");
+  return executeFastAbortRequest(params, request);
 }

@@ -1,47 +1,11 @@
-# @openclaw/feishu
+# OpenClaw Feishu/Lark
 
-Feishu/Lark channel plugin for OpenClaw (WebSocket bot events).
+Official OpenClaw channel plugin for Feishu and Lark workplace chats. Community maintained by @m1heng.
 
-## Install (local checkout)
-
-```bash
-openclaw plugins install ./extensions/feishu
-```
-
-## Install (npm)
+Install from OpenClaw:
 
 ```bash
 openclaw plugins install @openclaw/feishu
 ```
 
-Onboarding: select Feishu/Lark and confirm the install prompt to fetch the plugin automatically.
-
-## Config
-
-```json5
-{
-  channels: {
-    feishu: {
-      accounts: {
-        default: {
-          appId: "cli_xxx",
-          appSecret: "xxx",
-          domain: "feishu",
-          enabled: true,
-        },
-      },
-      dmPolicy: "pairing",
-      groupPolicy: "open",
-      blockStreaming: true,
-    },
-  },
-}
-```
-
-Lark (global) tenants should set `domain: "lark"` (or a full https:// domain).
-
-Restart the gateway after config changes.
-
-## Docs
-
-https://docs.openclaw.ai/channels/feishu
+Configure the Feishu/Lark app credentials in OpenClaw, then connect the plugin to the chats where agents should receive and send messages.

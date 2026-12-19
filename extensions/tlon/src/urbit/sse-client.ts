@@ -1,26 +1,67 @@
+import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
+import { createArmableStallWatchdog } from "openclaw/plugin-sdk/channel-outbound";
+import { readResponseTextLimited } from "openclaw/plugin-sdk/provider-http";
+import { sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
+import type { SsrFPolicy } from "openclaw/plugin-sdk/ssrf-runtime";
+import {
+  ensureUrbitChannelOpen,
+  pokeUrbitChannel,
+  putUrbitChannel,
+  scryUrbitPath,
+} from "./channel-ops.js";
+import { getUrbitContext, normalizeUrbitCookie } from "./context.js";
+import { UrbitHttpError } from "./errors.js";
+import { urbitFetch } from "./fetch.js";
+import { redactUrbitErrorText } from "./redact.js";
 
-export type UrbitSseLogger = {
+type UrbitSseLogger = {
   log?: (message: string) => void;
   error?: (message: string) => void;
 };
 
 type UrbitSseOptions = {
   ship?: string;
+  ssrfPolicy?: SsrFPolicy;
   onReconnect?: (client: UrbitSSEClient) => Promise<void> | void;
-  autoReconnect?: boolean;
-  maxReconnectAttempts?: number;
-  reconnectDelay?: number;
-  maxReconnectDelay?: number;
   logger?: UrbitSseLogger;
 };
+
+const MAX_SSE_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_RECONNECT_ATTEMPTS = 10;
+const SSE_STALL_TIMEOUT_MS = 60_000;
+
+function parseUrbitSsePayload(data: string): {
+  id?: number;
+  json?: unknown;
+  response?: string;
+  ok?: string;
+  err?: unknown;
+} {
+  if (Buffer.byteLength(data, "utf8") > MAX_SSE_PAYLOAD_BYTES) {
+    throw new Error("Tlon Urbit SSE payload exceeds 16 MiB limit");
+  }
+  try {
+    return JSON.parse(data) as ReturnType<typeof parseUrbitSsePayload>;
+  } catch (cause) {
+    throw new Error("Tlon Urbit SSE event was malformed JSON", { cause });
+  }
+}
+
+function parseUrbitSseEventId(value: string): number | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
 
 export class UrbitSSEClient {
   url: string;
   cookie: string;
   ship: string;
   channelId: string;
-  channelUrl: string;
   subscriptions: Array<{
     id: number;
     action: "subscribe";
@@ -30,50 +71,62 @@ export class UrbitSSEClient {
   }> = [];
   eventHandlers = new Map<
     number,
-    { event?: (data: unknown) => void; err?: (error: unknown) => void; quit?: () => void }
+    Omit<Parameters<UrbitSSEClient["subscribe"]>[0], "app" | "path">
   >();
   aborted = false;
   streamController: AbortController | null = null;
   onReconnect: UrbitSseOptions["onReconnect"] | null;
-  autoReconnect: boolean;
   reconnectAttempts = 0;
-  maxReconnectAttempts: number;
-  reconnectDelay: number;
-  maxReconnectDelay: number;
   isConnected = false;
   logger: UrbitSseLogger;
+  ssrfPolicy?: SsrFPolicy;
+  streamRelease: (() => Promise<void>) | null = null;
+
+  private lastHeardEventId = -1;
+  private lastAcknowledgedEventId = -1;
+  private readonly ackThreshold = 20;
+  private readonly reconnectAbortController = new AbortController();
+  private pendingPoke?: { id: number; resolve: () => void; reject: (error: Error) => void };
 
   constructor(url: string, cookie: string, options: UrbitSseOptions = {}) {
-    this.url = url;
-    this.cookie = cookie.split(";")[0];
-    this.ship = options.ship?.replace(/^~/, "") ?? this.resolveShipFromUrl(url);
-    this.channelId = `${Math.floor(Date.now() / 1000)}-${Math.random().toString(36).substring(2, 8)}`;
-    this.channelUrl = `${url}/~/channel/${this.channelId}`;
+    const ctx = getUrbitContext(url, options.ship);
+    this.url = ctx.baseUrl;
+    this.cookie = normalizeUrbitCookie(cookie);
+    this.ship = ctx.ship;
+    this.channelId = `${Math.floor(Date.now() / 1000)}-${randomUUID()}`;
     this.onReconnect = options.onReconnect ?? null;
-    this.autoReconnect = options.autoReconnect !== false;
-    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 10;
-    this.reconnectDelay = options.reconnectDelay ?? 1000;
-    this.maxReconnectDelay = options.maxReconnectDelay ?? 30000;
     this.logger = options.logger ?? {};
+    this.ssrfPolicy = options.ssrfPolicy;
   }
 
-  private resolveShipFromUrl(url: string): string {
-    try {
-      const parsed = new URL(url);
-      const host = parsed.hostname;
-      if (host.includes(".")) {
-        return host.split(".")[0] ?? host;
-      }
-      return host;
-    } catch {
-      return "";
-    }
+  private channelRequestContext() {
+    return {
+      baseUrl: this.url,
+      cookie: this.cookie,
+      ship: this.ship,
+      channelId: this.channelId,
+      ssrfPolicy: this.ssrfPolicy,
+    };
+  }
+
+  private resetChannelIdentity(): void {
+    this.channelId = `${Math.floor(Date.now() / 1000)}-${randomUUID()}`;
+    this.lastHeardEventId = -1;
+    this.lastAcknowledgedEventId = -1;
+  }
+
+  private async createCurrentChannel(): Promise<void> {
+    await ensureUrbitChannelOpen(this.channelRequestContext(), {
+      createBody: this.subscriptions,
+      createAuditContext: "tlon-urbit-channel-create",
+      beforeRequest: () => this.reconnectAbortController.signal.throwIfAborted(),
+    });
   }
 
   async subscribe(params: {
     app: string;
     path: string;
-    event?: (data: unknown) => void;
+    event?: (data: unknown) => Promise<void> | void;
     err?: (error: unknown) => void;
     quit?: () => void;
   }) {
@@ -100,66 +153,28 @@ export class UrbitSSEClient {
     return subId;
   }
 
-  private async sendSubscription(subscription: {
-    id: number;
-    action: "subscribe";
-    ship: string;
-    app: string;
-    path: string;
-  }) {
-    const response = await fetch(this.channelUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: this.cookie,
-      },
-      body: JSON.stringify([subscription]),
-      signal: AbortSignal.timeout(30_000),
+  private async sendSubscription(subscription: UrbitSSEClient["subscriptions"][number]) {
+    const { response, release } = await putUrbitChannel(this.channelRequestContext(), {
+      body: [subscription],
+      timeoutMs: 30_000,
+      auditContext: "tlon-urbit-subscribe",
     });
 
-    if (!response.ok && response.status !== 204) {
-      const errorText = await response.text();
-      throw new Error(`Subscribe failed: ${response.status} - ${errorText}`);
+    try {
+      if (!response.ok && response.status !== 204) {
+        const errorText = await readResponseTextLimited(response, 16 * 1024).catch(() => "");
+        const detail = errorText ? redactUrbitErrorText(errorText) : "";
+        throw new Error(`Subscribe failed: ${response.status}${detail ? ` - ${detail}` : ""}`);
+      }
+    } finally {
+      await release();
     }
   }
 
   async connect() {
-    const createResp = await fetch(this.channelUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: this.cookie,
-      },
-      body: JSON.stringify(this.subscriptions),
-      signal: AbortSignal.timeout(30_000),
-    });
-
-    if (!createResp.ok && createResp.status !== 204) {
-      throw new Error(`Channel creation failed: ${createResp.status}`);
-    }
-
-    const pokeResp = await fetch(this.channelUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: this.cookie,
-      },
-      body: JSON.stringify([
-        {
-          id: Date.now(),
-          action: "poke",
-          ship: this.ship,
-          app: "hood",
-          mark: "helm-hi",
-          json: "Opening API channel",
-        },
-      ]),
-      signal: AbortSignal.timeout(30_000),
-    });
-
-    if (!pokeResp.ok && pokeResp.status !== 204) {
-      throw new Error(`Channel activation failed: ${pokeResp.status}`);
-    }
+    this.lastHeardEventId = -1;
+    this.lastAcknowledgedEventId = -1;
+    await this.createCurrentChannel();
 
     await this.openStream();
     this.isConnected = true;
@@ -167,61 +182,164 @@ export class UrbitSSEClient {
   }
 
   async openStream() {
-    // Use AbortController with manual timeout so we only abort during initial connection,
-    // not after the SSE stream is established and actively streaming.
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 60_000);
 
-    const response = await fetch(this.channelUrl, {
-      method: "GET",
-      headers: {
-        Accept: "text/event-stream",
-        Cookie: this.cookie,
-      },
-      signal: controller.signal,
-    });
+    this.streamController = controller;
 
-    // Clear timeout once connection established (headers received)
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      throw new Error(`Stream connection failed: ${response.status}`);
+    let stream: Awaited<ReturnType<typeof urbitFetch>>;
+    try {
+      stream = await urbitFetch({
+        baseUrl: this.url,
+        path: `/~/channel/${this.channelId}`,
+        init: {
+          method: "GET",
+          headers: {
+            Accept: "text/event-stream",
+            Cookie: this.cookie,
+          },
+        },
+        ssrfPolicy: this.ssrfPolicy,
+        signal: AbortSignal.any([controller.signal, this.reconnectAbortController.signal]),
+        beforeRequest: () => this.reconnectAbortController.signal.throwIfAborted(),
+        auditContext: "tlon-urbit-sse-stream",
+      });
+    } finally {
+      clearTimeout(timeoutId);
     }
 
-    this.processStream(response.body).catch((error) => {
+    const { response, release } = stream;
+    if (this.reconnectAbortController.signal.aborted) {
+      await release();
+      this.reconnectAbortController.signal.throwIfAborted();
+    }
+    this.streamRelease = release;
+
+    if (!response.ok || !response.body) {
+      this.streamRelease = null;
+      await release();
+      if (!response.ok) {
+        throw new UrbitHttpError({ operation: "Stream connection", status: response.status });
+      }
+      return;
+    }
+
+    this.processStream(response.body).catch((error: unknown) => {
       if (!this.aborted) {
         this.logger.error?.(`Stream error: ${String(error)}`);
         for (const { err } of this.eventHandlers.values()) {
-          if (err) {
-            err(error);
-          }
+          err?.(error);
         }
       }
     });
   }
 
-  async processStream(body: ReadableStream<Uint8Array> | Readable | null) {
+  async processStream(body: unknown) {
     if (!body) {
       return;
     }
-    const stream = body instanceof ReadableStream ? Readable.fromWeb(body) : body;
+    const stream =
+      body instanceof ReadableStream
+        ? Readable.fromWeb(body as never)
+        : (body as NodeJS.ReadableStream);
+    const streamController = this.streamController;
+    const watchdog = createArmableStallWatchdog({
+      label: "tlon-sse",
+      timeoutMs: SSE_STALL_TIMEOUT_MS,
+      onTimeout: ({ idleMs }) => {
+        const error = new Error(
+          `Tlon Urbit SSE stream stalled: no data for ${Math.round(idleMs / 1000)}s`,
+        );
+        streamController?.abort(error);
+        if (stream instanceof Readable) {
+          stream.destroy(error);
+        }
+      },
+    });
+    watchdog.arm();
+    const decoder = new TextDecoder();
     let buffer = "";
+    let bufferBytes = 0;
+    let pendingDelimiterNewline = false;
+    let pendingCarriageReturn = false;
+
+    const appendPending = (text: string) => {
+      const previousCodeUnit = buffer.charCodeAt(buffer.length - 1);
+      const firstCodeUnit = text.charCodeAt(0);
+      const joinsSurrogatePair =
+        previousCodeUnit >= 0xd800 &&
+        previousCodeUnit <= 0xdbff &&
+        firstCodeUnit >= 0xdc00 &&
+        firstCodeUnit <= 0xdfff;
+      const nextBytes =
+        bufferBytes + Buffer.byteLength(text, "utf8") - (joinsSurrogatePair ? 2 : 0);
+      if (nextBytes > MAX_SSE_PAYLOAD_BYTES) {
+        throw new Error("Tlon Urbit SSE stream buffer exceeded 16 MiB limit");
+      }
+      buffer += text;
+      bufferBytes = nextBytes;
+    };
+    const consumeText = async (rawText: string) => {
+      if (rawText.length === 0) {
+        return;
+      }
+      const startsWithPendingLineFeed = pendingCarriageReturn && rawText.startsWith("\n");
+      pendingCarriageReturn = rawText.endsWith("\r");
+      const text = (startsWithPendingLineFeed ? rawText.slice(1) : rawText).replace(/\r\n?/g, "\n");
+      let offset = 0;
+      if (pendingDelimiterNewline && text.length > 0) {
+        pendingDelimiterNewline = false;
+        if (text.startsWith("\n")) {
+          await this.processEvent(buffer);
+          buffer = "";
+          bufferBytes = 0;
+          offset = 1;
+        } else {
+          appendPending("\n");
+        }
+      }
+      while (offset < text.length) {
+        const eventEnd = text.indexOf("\n\n", offset);
+        if (eventEnd === -1) {
+          const endsWithNewline = text.endsWith("\n");
+          appendPending(text.slice(offset, endsWithNewline ? -1 : undefined));
+          pendingDelimiterNewline = endsWithNewline;
+          return;
+        }
+        appendPending(text.slice(offset, eventEnd));
+        await this.processEvent(buffer);
+        buffer = "";
+        bufferBytes = 0;
+        offset = eventEnd + 2;
+      }
+    };
 
     try {
       for await (const chunk of stream) {
         if (this.aborted) {
           break;
         }
-        buffer += chunk.toString();
-        let eventEnd;
-        while ((eventEnd = buffer.indexOf("\n\n")) !== -1) {
-          const eventData = buffer.substring(0, eventEnd);
-          buffer = buffer.substring(eventEnd + 2);
-          this.processEvent(eventData);
+        watchdog.disarm();
+        if (typeof chunk === "string") {
+          await consumeText(decoder.decode());
+          await consumeText(chunk);
+        } else {
+          await consumeText(decoder.decode(chunk as Uint8Array, { stream: true }));
         }
+        watchdog.arm();
       }
+      await consumeText(decoder.decode());
     } finally {
-      if (!this.aborted && this.autoReconnect) {
+      watchdog.stop();
+      if (this.streamRelease) {
+        const release = this.streamRelease;
+        this.streamRelease = null;
+        await release();
+      }
+      this.streamController = null;
+      if (this.pendingPoke) {
+        this.pendingPoke.reject(new Error("Tlon poke stream ended before confirmation"));
+      } else if (!this.aborted) {
         this.isConnected = false;
         this.logger.log?.("[SSE] Stream ended, attempting reconnection...");
         await this.attemptReconnect();
@@ -229,167 +347,253 @@ export class UrbitSSEClient {
     }
   }
 
-  processEvent(eventData: string) {
-    const lines = eventData.split("\n");
-    let data: string | null = null;
+  async processEvent(eventData: string): Promise<void> {
+    const lines = eventData.split(/\r\n|\r|\n/);
+    const dataLines: string[] = [];
+    let eventId: number | null = null;
 
     for (const line of lines) {
-      if (line.startsWith("data: ")) {
-        data = line.substring(6);
+      if (line.startsWith("id:")) {
+        eventId = parseUrbitSseEventId(line.slice("id:".length).trim());
+      }
+      if (line.startsWith("data:")) {
+        const value = line.slice("data:".length);
+        dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
       }
     }
 
+    const data = dataLines.join("\n");
     if (!data) {
       return;
     }
 
+    let parsed: ReturnType<typeof parseUrbitSsePayload>;
     try {
-      const parsed = JSON.parse(data) as { id?: number; json?: unknown; response?: string };
-
-      if (parsed.response === "quit") {
-        if (parsed.id) {
-          const handlers = this.eventHandlers.get(parsed.id);
-          if (handlers?.quit) {
-            handlers.quit();
-          }
-        }
-        return;
-      }
-
-      if (parsed.id && this.eventHandlers.has(parsed.id)) {
-        const { event } = this.eventHandlers.get(parsed.id) ?? {};
-        if (event && parsed.json) {
-          event(parsed.json);
-        }
-      } else if (parsed.json) {
-        for (const { event } of this.eventHandlers.values()) {
-          if (event) {
-            event(parsed.json);
-          }
-        }
-      }
+      parsed = parseUrbitSsePayload(data);
     } catch (error) {
       this.logger.error?.(`Error parsing SSE event: ${String(error)}`);
+      await this.acknowledgeHandledEventIfNeeded(eventId);
+      return;
+    }
+
+    if (parsed.response === "poke") {
+      const pending = this.pendingPoke;
+      if (pending && pending.id === parsed.id) {
+        if (parsed.err !== undefined) {
+          const detail = typeof parsed.err === "string" ? parsed.err : JSON.stringify(parsed.err);
+          pending.reject(
+            new Error(`Tlon poke failed: ${redactUrbitErrorText(detail.slice(0, 16 * 1024))}`),
+          );
+        } else if (parsed.ok === "ok") {
+          pending.resolve();
+        } else {
+          pending.reject(new Error("Tlon poke returned an unrecognized confirmation"));
+        }
+      }
+    } else if (parsed.response === "quit") {
+      if (parsed.id) {
+        const handlers = this.eventHandlers.get(parsed.id);
+        if (handlers?.quit) {
+          handlers.quit();
+        }
+      }
+    } else if (parsed.id && this.eventHandlers.has(parsed.id)) {
+      const { event } = this.eventHandlers.get(parsed.id) ?? {};
+      if (event && parsed.json) {
+        await event(parsed.json);
+      }
+    } else if (parsed.json) {
+      for (const { event } of this.eventHandlers.values()) {
+        if (event) {
+          await event(parsed.json);
+        }
+      }
+    }
+    await this.acknowledgeHandledEventIfNeeded(eventId);
+  }
+
+  private async acknowledgeHandledEventIfNeeded(eventId: number | null): Promise<void> {
+    if (eventId === null || eventId <= this.lastAcknowledgedEventId) {
+      return;
+    }
+    this.lastHeardEventId = Math.max(this.lastHeardEventId, eventId);
+    if (this.lastHeardEventId - this.lastAcknowledgedEventId <= this.ackThreshold) {
+      return;
+    }
+    await this.ack(this.lastHeardEventId);
+  }
+
+  async poke(params: { app: string; mark: string; json: unknown; beforeRequest?: () => void }) {
+    const action = new UrbitSSEClient(this.url, this.cookie, {
+      ship: this.ship,
+      ssrfPolicy: this.ssrfPolicy,
+      logger: this.logger,
+    });
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let dispatched = false;
+    try {
+      const id = await pokeUrbitChannel(action.channelRequestContext(), {
+        ...params,
+        beforeRequest: () => {
+          params.beforeRequest?.();
+          dispatched = true;
+        },
+        auditContext: "tlon-urbit-poke",
+        timeoutMs: 30_000,
+      });
+      const result = new Promise<void>((resolve, reject) => {
+        action.pendingPoke = { id, resolve, reject };
+        timeout = setTimeout(
+          () => reject(new Error("Tlon poke timed out waiting for confirmation")),
+          30_000,
+        );
+      });
+      await Promise.all([result, action.openStream()]);
+      return id;
+    } finally {
+      clearTimeout(timeout);
+      if (dispatched) {
+        await action.close();
+      }
     }
   }
 
-  async poke(params: { app: string; mark: string; json: unknown }) {
-    const pokeId = Date.now();
-    const pokeData = {
-      id: pokeId,
-      action: "poke",
-      ship: this.ship,
-      app: params.app,
-      mark: params.mark,
-      json: params.json,
+  async scry(path: string, beforeRequest?: () => void) {
+    return await scryUrbitPath(
+      { ...this.channelRequestContext(), beforeRequest },
+      {
+        path,
+        auditContext: "tlon-urbit-scry",
+      },
+    );
+  }
+
+  updateCookie(newCookie: string): void {
+    this.cookie = normalizeUrbitCookie(newCookie);
+  }
+
+  private async ack(eventId: number): Promise<void> {
+    const ackData = {
+      id: Date.now(),
+      action: "ack",
+      "event-id": eventId,
     };
 
-    const response = await fetch(this.channelUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: this.cookie,
-      },
-      body: JSON.stringify([pokeData]),
-      signal: AbortSignal.timeout(30_000),
+    const { response, release } = await putUrbitChannel(this.channelRequestContext(), {
+      body: [ackData],
+      timeoutMs: 10_000,
+      auditContext: "tlon-urbit-ack",
     });
 
-    if (!response.ok && response.status !== 204) {
-      const errorText = await response.text();
-      throw new Error(`Poke failed: ${response.status} - ${errorText}`);
+    try {
+      if (!response.ok) {
+        throw new Error(`Ack failed with status ${response.status}`);
+      }
+      this.lastAcknowledgedEventId = eventId;
+    } finally {
+      await release();
     }
-
-    return pokeId;
-  }
-
-  async scry(path: string) {
-    const scryUrl = `${this.url}/~/scry${path}`;
-    const response = await fetch(scryUrl, {
-      method: "GET",
-      headers: {
-        Cookie: this.cookie,
-      },
-      signal: AbortSignal.timeout(30_000),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Scry failed: ${response.status} for path ${path}`);
-    }
-
-    return await response.json();
   }
 
   async attemptReconnect() {
-    if (this.aborted || !this.autoReconnect) {
+    if (this.aborted) {
       this.logger.log?.("[SSE] Reconnection aborted or disabled");
       return;
     }
 
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      this.logger.error?.(
-        `[SSE] Max reconnection attempts (${this.maxReconnectAttempts}) reached. Giving up.`,
+    if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      this.logger.log?.(
+        `[SSE] Max reconnection attempts (${MAX_RECONNECT_ATTEMPTS}) reached. Waiting 10s before resetting...`,
       );
-      return;
+      if (!(await this.waitForReconnectDelay(10_000)) || this.aborted) {
+        return;
+      }
+      this.reconnectAttempts = 0;
+      this.logger.log?.("[SSE] Reconnection attempts reset, resuming reconnection...");
     }
 
     this.reconnectAttempts += 1;
-    const delay = Math.min(
-      this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1),
-      this.maxReconnectDelay,
-    );
+    const delay = Math.min(1_000 * 2 ** (this.reconnectAttempts - 1), 30_000);
 
     this.logger.log?.(
-      `[SSE] Reconnection attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts} in ${delay}ms...`,
+      `[SSE] Reconnection attempt ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms...`,
     );
 
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (!(await this.waitForReconnectDelay(delay)) || this.aborted) {
+      return;
+    }
 
     try {
-      this.channelId = `${Math.floor(Date.now() / 1000)}-${Math.random().toString(36).substring(2, 8)}`;
-      this.channelUrl = `${this.url}/~/channel/${this.channelId}`;
-
       if (this.onReconnect) {
         await this.onReconnect(this);
       }
 
-      await this.connect();
+      try {
+        await this.openStream();
+      } catch (error) {
+        if (!(error instanceof UrbitHttpError) || error.status !== 404) {
+          throw error;
+        }
+        this.resetChannelIdentity();
+        await this.createCurrentChannel();
+        await this.openStream();
+      }
+      this.isConnected = true;
+      this.reconnectAttempts = 0;
       this.logger.log?.("[SSE] Reconnection successful!");
     } catch (error) {
+      if (this.aborted) {
+        return;
+      }
       this.logger.error?.(`[SSE] Reconnection failed: ${String(error)}`);
       await this.attemptReconnect();
     }
   }
 
-  async close() {
+  stopReceiving(): void {
+    this.pendingPoke?.reject(new Error("Tlon poke stopped before confirmation"));
     this.aborted = true;
     this.isConnected = false;
+    this.reconnectAbortController.abort();
+    this.streamController?.abort();
+  }
+
+  async close() {
+    this.stopReceiving();
 
     try {
-      const unsubscribes = this.subscriptions.map((sub) => ({
-        id: sub.id,
-        action: "unsubscribe",
-        subscription: sub.id,
-      }));
-
-      await fetch(this.channelUrl, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          Cookie: this.cookie,
-        },
-        body: JSON.stringify(unsubscribes),
-        signal: AbortSignal.timeout(30_000),
+      const { response, release } = await putUrbitChannel(this.channelRequestContext(), {
+        body: [{ action: "delete" }],
+        timeoutMs: 30_000,
+        auditContext: "tlon-urbit-channel-close",
       });
-
-      await fetch(this.channelUrl, {
-        method: "DELETE",
-        headers: {
-          Cookie: this.cookie,
-        },
-        signal: AbortSignal.timeout(30_000),
-      });
+      try {
+        if (!response.ok) {
+          throw new UrbitHttpError({ operation: "Channel close", status: response.status });
+        }
+      } finally {
+        await release();
+      }
     } catch (error) {
       this.logger.error?.(`Error closing channel: ${String(error)}`);
+    }
+
+    if (this.streamRelease) {
+      const release = this.streamRelease;
+      this.streamRelease = null;
+      await release();
+    }
+  }
+
+  private async waitForReconnectDelay(delayMs: number): Promise<boolean> {
+    try {
+      await sleepWithAbort(delayMs, this.reconnectAbortController.signal);
+      return true;
+    } catch (error) {
+      if (this.reconnectAbortController.signal.aborted) {
+        return false;
+      }
+      throw error;
     }
   }
 }

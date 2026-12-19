@@ -1,165 +1,98 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import "./test-helpers/fast-core-tools.js";
-import { createOpenClawTools } from "./openclaw-tools.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { REDACTED_SENTINEL, redactConfigSnapshot } from "../config/redact-snapshot.js";
+import { makeSnapshot } from "../config/redact-snapshot.test-helpers.js";
+import { applyCodeModeCatalog } from "./code-mode.js";
+import {
+  createCodeModeHarness,
+  resetCodeModeTestState,
+  resultDetails,
+} from "./code-mode.test-support.js";
+import { createGatewayTool } from "./tools/gateway-tool.js";
 
-vi.mock("./tools/gateway.js", () => ({
-  callGatewayTool: vi.fn(async (method: string) => {
-    if (method === "config.get") {
-      return { hash: "hash-1" };
-    }
-    return { ok: true };
-  }),
+const { callGatewayToolMock } = vi.hoisted(() => ({
+  callGatewayToolMock: vi.fn(),
 }));
 
+// mock-isolation: Config projection tests provide RPC results without connecting to a Gateway.
+vi.mock("./tools/gateway.js", () => ({
+  callGatewayTool: callGatewayToolMock,
+  readGatewayCallOptions: () => ({}),
+}));
+
+const readConfig = (path?: string) =>
+  createGatewayTool().execute("config-read", { action: "config.get", path });
+
 describe("gateway tool", () => {
-  it("schedules SIGUSR1 restart", async () => {
-    vi.useFakeTimers();
-    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
-    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
-    const previousProfile = process.env.OPENCLAW_PROFILE;
-    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-test-"));
-    process.env.OPENCLAW_STATE_DIR = stateDir;
-    process.env.OPENCLAW_PROFILE = "isolated";
+  afterEach(resetCodeModeTestState);
 
-    try {
-      const tool = createOpenClawTools({
-        config: { commands: { restart: true } },
-      }).find((candidate) => candidate.name === "gateway");
-      expect(tool).toBeDefined();
-      if (!tool) {
-        throw new Error("missing gateway tool");
-      }
-
-      const result = await tool.execute("call1", {
-        action: "restart",
-        delayMs: 0,
-      });
-      expect(result.details).toMatchObject({
-        ok: true,
-        pid: process.pid,
-        signal: "SIGUSR1",
-        delayMs: 0,
-      });
-
-      const sentinelPath = path.join(stateDir, "restart-sentinel.json");
-      const raw = await fs.readFile(sentinelPath, "utf-8");
-      const parsed = JSON.parse(raw) as {
-        payload?: { kind?: string; doctorHint?: string | null };
-      };
-      expect(parsed.payload?.kind).toBe("restart");
-      expect(parsed.payload?.doctorHint).toBe(
-        "Run: openclaw --profile isolated doctor --non-interactive",
-      );
-
-      expect(kill).not.toHaveBeenCalled();
-      await vi.runAllTimersAsync();
-      expect(kill).toHaveBeenCalledWith(process.pid, "SIGUSR1");
-    } finally {
-      kill.mockRestore();
-      vi.useRealTimers();
-      if (previousStateDir === undefined) {
-        delete process.env.OPENCLAW_STATE_DIR;
-      } else {
-        process.env.OPENCLAW_STATE_DIR = previousStateDir;
-      }
-      if (previousProfile === undefined) {
-        delete process.env.OPENCLAW_PROFILE;
-      } else {
-        process.env.OPENCLAW_PROFILE = previousProfile;
-      }
-    }
-  });
-
-  it("passes config.apply through gateway call", async () => {
-    const { callGatewayTool } = await import("./tools/gateway.js");
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:whatsapp:dm:+15555550123",
-    }).find((candidate) => candidate.name === "gateway");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing gateway tool");
-    }
-
-    const raw = '{\n  agents: { defaults: { workspace: "~/openclaw" } }\n}\n';
-    await tool.execute("call2", {
-      action: "config.apply",
-      raw,
-    });
-
-    expect(callGatewayTool).toHaveBeenCalledWith("config.get", expect.any(Object), {});
-    expect(callGatewayTool).toHaveBeenCalledWith(
-      "config.apply",
-      expect.any(Object),
-      expect.objectContaining({
-        raw: raw.trim(),
-        baseHash: "hash-1",
-        sessionKey: "agent:main:whatsapp:dm:+15555550123",
-      }),
+  beforeEach(() => {
+    callGatewayToolMock.mockClear();
+    callGatewayToolMock.mockImplementation(async (method: string) =>
+      method === "config.get" ? { config: { tools: {} } } : { ok: true },
     );
   });
 
-  it("passes config.patch through gateway call", async () => {
-    const { callGatewayTool } = await import("./tools/gateway.js");
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:whatsapp:dm:+15555550123",
-    }).find((candidate) => candidate.name === "gateway");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing gateway tool");
-    }
-
-    const raw = '{\n  channels: { telegram: { groups: { "*": { requireMention: false } } } }\n}\n';
-    await tool.execute("call4", {
-      action: "config.patch",
-      raw,
+  it("preserves scoped redacted config.get data through Code Mode", async () => {
+    const secret = "fixture-gateway-token-not-live";
+    const snapshot = redactConfigSnapshot(
+      makeSnapshot({ gateway: { port: 19_001, auth: { token: secret } } }),
+      { "gateway.auth.token": { sensitive: true } },
+    );
+    callGatewayToolMock.mockResolvedValue(snapshot);
+    const gateway = createGatewayTool();
+    const direct = await gateway.execute("direct-config", {
+      action: "config.get",
+      path: "gateway",
     });
-
-    expect(callGatewayTool).toHaveBeenCalledWith("config.get", expect.any(Object), {});
-    expect(callGatewayTool).toHaveBeenCalledWith(
-      "config.patch",
-      expect.any(Object),
-      expect.objectContaining({
-        raw: raw.trim(),
-        baseHash: "hash-1",
-        sessionKey: "agent:main:whatsapp:dm:+15555550123",
+    const expected = {
+      ok: true,
+      result: {
+        hash: "abc123",
+        path: "gateway",
+        config: { port: 19_001, auth: { token: REDACTED_SENTINEL } },
+      },
+    };
+    expect(direct.details).toEqual(expected);
+    expect(direct.content).toEqual([{ type: "text", text: JSON.stringify(expected) }]);
+    const h = createCodeModeHarness();
+    applyCodeModeCatalog({ ...h.ctx, tools: [...h.tools, gateway] });
+    const bridged = resultDetails(
+      await h.tools[0]!.execute("config-through-code", {
+        code: 'return await gateway({ action: "config.get", path: "gateway" });',
       }),
     );
+    expect(bridged).toMatchObject({ status: "completed", value: expected });
+    expect(JSON.stringify(bridged)).not.toContain(secret);
   });
 
-  it("passes update.run through gateway call", async () => {
-    const { callGatewayTool } = await import("./tools/gateway.js");
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:whatsapp:dm:+15555550123",
-    }).find((candidate) => candidate.name === "gateway");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing gateway tool");
-    }
+  it.each(["tools.missing", "...", "constructor.prototype"])(
+    "rejects invalid config.get path %s",
+    async (path) => {
+      await expect(readConfig(path)).rejects.toThrow(`config path not found: ${path}`);
+    },
+  );
 
-    await tool.execute("call3", {
-      action: "update.run",
-      note: "test update",
+  it("reads config.get paths with bracketed array indexes", async () => {
+    callGatewayToolMock.mockResolvedValueOnce({
+      config: { agents: { entries: { ops: { skills: ["deploy"] } } } },
     });
 
-    expect(callGatewayTool).toHaveBeenCalledWith(
-      "update.run",
-      expect.any(Object),
-      expect.objectContaining({
-        note: "test update",
-        sessionKey: "agent:main:whatsapp:dm:+15555550123",
-      }),
+    const path = "agents.entries.ops.skills[0]";
+    expect((await readConfig(path)).content).toEqual([
+      {
+        type: "text",
+        text: JSON.stringify({ ok: true, result: { path, config: "deploy" } }),
+      },
+    ]);
+  });
+
+  it("requires a narrower config.get path for oversized output", async () => {
+    callGatewayToolMock.mockResolvedValueOnce({
+      config: { oversized: "x".repeat(100_000) },
+    });
+
+    await expect(readConfig()).rejects.toThrow(
+      "config.get response is too large; use path to request a narrower config subtree",
     );
-    const updateCall = vi
-      .mocked(callGatewayTool)
-      .mock.calls.find((call) => call[0] === "update.run");
-    expect(updateCall).toBeDefined();
-    if (updateCall) {
-      const [, opts, params] = updateCall;
-      expect(opts).toMatchObject({ timeoutMs: 20 * 60_000 });
-      expect(params).toMatchObject({ timeoutMs: 20 * 60_000 });
-    }
   });
 });

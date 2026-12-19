@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
+import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import type { TelnyxConfig } from "../config.js";
 import type {
+  AnswerCallInput,
   EndReason,
+  GetCallStatusInput,
+  GetCallStatusResult,
   HangupCallInput,
   InitiateCallInput,
   InitiateCallResult,
@@ -11,142 +15,103 @@ import type {
   StartListeningInput,
   StopListeningInput,
   WebhookContext,
+  WebhookParseOptions,
   WebhookVerificationResult,
 } from "../types.js";
-import type { VoiceCallProvider } from "./base.js";
+import { verifyTelnyxWebhook } from "../webhook-security.js";
+import {
+  assertVoiceCallProviderSetting,
+  CallNeedsHangupError,
+  type VoiceCallProvider,
+} from "./base.js";
+import { createCarrierApi } from "./shared/carrier-api.js";
 
-/**
- * Telnyx Voice API provider implementation.
- *
- * Uses Telnyx Call Control API v2 for managing calls.
- * @see https://developers.telnyx.com/docs/api/v2/call-control
- */
-export interface TelnyxProviderOptions {
-  /** Allow unsigned webhooks when no public key is configured */
-  allowUnsignedWebhooks?: boolean;
+interface TelnyxProviderOptions {
+  skipVerification?: boolean;
+}
+
+const NOISE_SUPPRESSION_START_TIMEOUT_MS = 5_000;
+
+const NOISE_SUPPRESSION_START_FIELDS = {
+  direction: "outbound",
+  noise_suppression_engine: "Krisp",
+  noise_suppression_engine_config: { model: "krisp-viva-tel-v2.kef" },
+} as const;
+
+const HANGUP_REASONS = new Map<string, EndReason>([
+  ["normal_clearing", "completed"],
+  ["normal_unspecified", "completed"],
+  ["originator_cancel", "hangup-bot"],
+  ["call_rejected", "busy"],
+  ["user_busy", "busy"],
+  ["no_answer", "no-answer"],
+  ["no_user_response", "no-answer"],
+  ["destination_out_of_order", "failed"],
+  ["network_out_of_order", "failed"],
+  ["service_unavailable", "failed"],
+  ["recovery_on_timer_expire", "failed"],
+  ["machine_detected", "voicemail"],
+  ["fax_detected", "voicemail"],
+  ["user_hangup", "hangup-user"],
+  ["subscriber_absent", "hangup-user"],
+]);
+
+function normalizeTelnyxDirection(
+  direction: string | undefined,
+): "inbound" | "outbound" | undefined {
+  if (direction === "incoming" || direction === "inbound") {
+    return "inbound";
+  }
+  if (direction === "outgoing" || direction === "outbound") {
+    return "outbound";
+  }
+  return undefined;
+}
+
+function normalizeBase64ForCompare(value: string): string {
+  return value.replace(/[=]+$/u, "").replace(/-/gu, "+").replace(/_/gu, "/");
+}
+
+function decodeClientStateBase64(value: string): string | null {
+  const buffer = Buffer.from(value, "base64");
+  if (normalizeBase64ForCompare(buffer.toString("base64")) !== normalizeBase64ForCompare(value)) {
+    return null;
+  }
+  return buffer.toString("utf8");
 }
 
 export class TelnyxProvider implements VoiceCallProvider {
   readonly name = "telnyx" as const;
 
-  private readonly apiKey: string;
   private readonly connectionId: string;
   private readonly publicKey: string | undefined;
+  private readonly noiseSuppression: boolean;
   private readonly options: TelnyxProviderOptions;
-  private readonly baseUrl = "https://api.telnyx.com/v2";
+  private readonly api: ReturnType<typeof createCarrierApi>;
 
   constructor(config: TelnyxConfig, options: TelnyxProviderOptions = {}) {
-    if (!config.apiKey) {
-      throw new Error("Telnyx API key is required");
-    }
-    if (!config.connectionId) {
-      throw new Error("Telnyx connection ID is required");
-    }
+    assertVoiceCallProviderSetting(config.apiKey, "Telnyx API key is required");
+    assertVoiceCallProviderSetting(config.connectionId, "Telnyx connection ID is required");
 
-    this.apiKey = config.apiKey;
     this.connectionId = config.connectionId;
     this.publicKey = config.publicKey;
+    this.noiseSuppression = config.noiseSuppression === true;
     this.options = options;
-  }
-
-  /**
-   * Make an authenticated request to the Telnyx API.
-   */
-  private async apiRequest<T = unknown>(
-    endpoint: string,
-    body: Record<string, unknown>,
-    options?: { allowNotFound?: boolean },
-  ): Promise<T> {
-    const response = await fetch(`${this.baseUrl}${endpoint}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
+    this.api = createCarrierApi("Telnyx", "https://api.telnyx.com/v2", `Bearer ${config.apiKey}`, {
+      statusContentType: "application/json",
     });
-
-    if (!response.ok) {
-      if (options?.allowNotFound && response.status === 404) {
-        return undefined as T;
-      }
-      const errorText = await response.text();
-      throw new Error(`Telnyx API error: ${response.status} ${errorText}`);
-    }
-
-    const text = await response.text();
-    return text ? (JSON.parse(text) as T) : (undefined as T);
   }
 
-  /**
-   * Verify Telnyx webhook signature using Ed25519.
-   */
   verifyWebhook(ctx: WebhookContext): WebhookVerificationResult {
-    if (!this.publicKey) {
-      if (this.options.allowUnsignedWebhooks) {
-        console.warn("[telnyx] Webhook verification skipped (no public key configured)");
-        return { ok: true, reason: "verification skipped (no public key configured)" };
-      }
-      return {
-        ok: false,
-        reason: "Missing telnyx.publicKey (configure to verify webhooks)",
-      };
-    }
-
-    const signature = ctx.headers["telnyx-signature-ed25519"];
-    const timestamp = ctx.headers["telnyx-timestamp"];
-
-    if (!signature || !timestamp) {
-      return { ok: false, reason: "Missing signature or timestamp header" };
-    }
-
-    const signatureStr = Array.isArray(signature) ? signature[0] : signature;
-    const timestampStr = Array.isArray(timestamp) ? timestamp[0] : timestamp;
-
-    if (!signatureStr || !timestampStr) {
-      return { ok: false, reason: "Empty signature or timestamp" };
-    }
-
-    try {
-      const signedPayload = `${timestampStr}|${ctx.rawBody}`;
-      const signatureBuffer = Buffer.from(signatureStr, "base64");
-      const publicKeyBuffer = Buffer.from(this.publicKey, "base64");
-
-      const isValid = crypto.verify(
-        null, // Ed25519 doesn't use a digest
-        Buffer.from(signedPayload),
-        {
-          key: publicKeyBuffer,
-          format: "der",
-          type: "spki",
-        },
-        signatureBuffer,
-      );
-
-      if (!isValid) {
-        return { ok: false, reason: "Invalid signature" };
-      }
-
-      // Check timestamp is within 5 minutes
-      const eventTime = parseInt(timestampStr, 10) * 1000;
-      const now = Date.now();
-      if (Math.abs(now - eventTime) > 5 * 60 * 1000) {
-        return { ok: false, reason: "Timestamp too old" };
-      }
-
-      return { ok: true };
-    } catch (err) {
-      return {
-        ok: false,
-        reason: `Verification error: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
+    return verifyTelnyxWebhook(ctx, this.publicKey, {
+      skipVerification: this.options.skipVerification,
+    });
   }
 
-  /**
-   * Parse Telnyx webhook event into normalized format.
-   */
-  parseWebhookEvent(ctx: WebhookContext): ProviderWebhookParseResult {
+  parseWebhookEvent(
+    ctx: WebhookContext,
+    options?: WebhookParseOptions,
+  ): ProviderWebhookParseResult {
     try {
       const payload = JSON.parse(ctx.rawBody);
       const data = payload.data;
@@ -155,7 +120,7 @@ export class TelnyxProvider implements VoiceCallProvider {
         return { events: [], statusCode: 200 };
       }
 
-      const event = this.normalizeEvent(data);
+      const event = this.normalizeEvent(data, options?.verifiedRequestKey);
       return {
         events: event ? [event] : [],
         statusCode: 200,
@@ -165,19 +130,10 @@ export class TelnyxProvider implements VoiceCallProvider {
     }
   }
 
-  /**
-   * Convert Telnyx event to normalized event format.
-   */
-  private normalizeEvent(data: TelnyxEvent): NormalizedEvent | null {
-    // Decode client_state from Base64 (we encode it in initiateCall)
+  private normalizeEvent(data: TelnyxEvent, dedupeKey?: string): NormalizedEvent | null {
     let callId = "";
     if (data.payload?.client_state) {
-      try {
-        callId = Buffer.from(data.payload.client_state, "base64").toString("utf8");
-      } catch {
-        // Fallback if not valid Base64
-        callId = data.payload.client_state;
-      }
+      callId = decodeClientStateBase64(data.payload.client_state) ?? data.payload.client_state;
     }
     if (!callId) {
       callId = data.payload?.call_control_id || "";
@@ -185,20 +141,20 @@ export class TelnyxProvider implements VoiceCallProvider {
 
     const baseEvent = {
       id: data.id || crypto.randomUUID(),
+      dedupeKey,
       callId,
       providerCallId: data.payload?.call_control_id,
       timestamp: Date.now(),
+      direction: normalizeTelnyxDirection(data.payload?.direction),
+      from: data.payload?.from,
+      to: data.payload?.to,
     };
 
     switch (data.event_type) {
       case "call.initiated":
-        return { ...baseEvent, type: "call.initiated" };
-
       case "call.ringing":
-        return { ...baseEvent, type: "call.ringing" };
-
       case "call.answered":
-        return { ...baseEvent, type: "call.answered" };
+        return { ...baseEvent, type: data.event_type };
 
       case "call.bridged":
         return { ...baseEvent, type: "call.active" };
@@ -210,14 +166,19 @@ export class TelnyxProvider implements VoiceCallProvider {
           text: data.payload?.text || "",
         };
 
-      case "call.transcription":
+      case "call.transcription": {
+        const transcript =
+          data.payload?.transcription_data?.transcript ?? data.payload?.transcription ?? "";
+        if (!transcript.trim()) {
+          return null;
+        }
         return {
           ...baseEvent,
           type: "call.speech",
-          transcript: data.payload?.transcription || "",
-          isFinal: data.payload?.is_final ?? true,
-          confidence: data.payload?.confidence,
+          transcript,
+          isFinal: data.payload?.transcription_data?.is_final ?? data.payload?.is_final ?? true,
         };
+      }
 
       case "call.hangup":
         return {
@@ -233,53 +194,31 @@ export class TelnyxProvider implements VoiceCallProvider {
           digits: data.payload?.digit || "",
         };
 
+      case "streaming.failed":
+        return {
+          ...baseEvent,
+          type: "call.media-failed",
+          error: `Telnyx media stream failed: ${data.payload?.failure_reason || "no reason given"}`,
+        };
+
       default:
         return null;
     }
   }
 
-  /**
-   * Map Telnyx hangup cause to normalized end reason.
-   * @see https://developers.telnyx.com/docs/api/v2/call-control/Call-Commands#hangup-causes
-   */
   private mapHangupCause(cause?: string): EndReason {
-    switch (cause) {
-      case "normal_clearing":
-      case "normal_unspecified":
-        return "completed";
-      case "originator_cancel":
-        return "hangup-bot";
-      case "call_rejected":
-      case "user_busy":
-        return "busy";
-      case "no_answer":
-      case "no_user_response":
-        return "no-answer";
-      case "destination_out_of_order":
-      case "network_out_of_order":
-      case "service_unavailable":
-      case "recovery_on_timer_expire":
-        return "failed";
-      case "machine_detected":
-      case "fax_detected":
-        return "voicemail";
-      case "user_hangup":
-      case "subscriber_absent":
-        return "hangup-user";
-      default:
-        // Unknown cause - log it for debugging and return completed
-        if (cause) {
-          console.warn(`[telnyx] Unknown hangup cause: ${cause}`);
-        }
-        return "completed";
+    const reason = cause && HANGUP_REASONS.get(cause);
+    if (reason) {
+      return reason;
     }
+    if (cause) {
+      console.warn(`[telnyx] Unknown hangup cause: ${cause}`);
+    }
+    return "completed";
   }
 
-  /**
-   * Initiate an outbound call via Telnyx API.
-   */
   async initiateCall(input: InitiateCallInput): Promise<InitiateCallResult> {
-    const result = await this.apiRequest<TelnyxCallResponse>("/calls", {
+    const body: Record<string, unknown> = {
       connection_id: this.connectionId,
       to: input.to,
       from: input.from,
@@ -287,7 +226,9 @@ export class TelnyxProvider implements VoiceCallProvider {
       webhook_url_method: "POST",
       client_state: Buffer.from(input.callId).toString("base64"),
       timeout_secs: 30,
-    });
+      ...buildTelnyxStreamingFields(input.streamUrl, input.streamAuthToken),
+    };
+    const result = await this.api.request<TelnyxCallResponse>("/calls", body);
 
     return {
       providerCallId: result.data.call_control_id,
@@ -295,22 +236,75 @@ export class TelnyxProvider implements VoiceCallProvider {
     };
   }
 
-  /**
-   * Hang up a call via Telnyx API.
-   */
   async hangupCall(input: HangupCallInput): Promise<void> {
-    await this.apiRequest(
+    await this.api.request(
       `/calls/${input.providerCallId}/actions/hangup`,
       { command_id: crypto.randomUUID() },
       { allowNotFound: true },
     );
   }
 
-  /**
-   * Play TTS audio via Telnyx speak action.
-   */
+  async answerCall(input: AnswerCallInput): Promise<void> {
+    const issueStreamingFields = () => {
+      const stream = input.issueStream?.();
+      return buildTelnyxStreamingFields(stream?.streamUrl, stream?.streamAuthToken);
+    };
+    const suppression = this.noiseSuppression && input.issueStream !== undefined;
+    try {
+      await this.api.request(`/calls/${input.providerCallId}/actions/answer`, {
+        command_id: `openclaw-answer-${input.callId}`,
+        ...(suppression ? {} : issueStreamingFields()),
+      });
+    } catch (err) {
+      if (suppression) {
+        throw new CallNeedsHangupError(
+          `Telnyx answer failed before media started: ${formatErrorMessage(err)}`,
+          { cause: err },
+        );
+      }
+      throw err;
+    }
+    if (!suppression) {
+      return;
+    }
+    const suppressionRequestedAt = Date.now();
+    try {
+      await this.api.request(
+        `/calls/${input.providerCallId}/actions/suppression_start`,
+        { command_id: `openclaw-suppression-${input.callId}`, ...NOISE_SUPPRESSION_START_FIELDS },
+        { timeoutMs: NOISE_SUPPRESSION_START_TIMEOUT_MS },
+      );
+      console.log(
+        `[telnyx] Noise suppression started for call ${input.callId} (providerCallId=${input.providerCallId})`,
+      );
+    } catch (err) {
+      const timedOut = Date.now() - suppressionRequestedAt >= NOISE_SUPPRESSION_START_TIMEOUT_MS;
+      const call = `call ${input.callId} (providerCallId=${input.providerCallId})`;
+      console.warn(
+        timedOut
+          ? `[telnyx] Noise suppression unconfirmed for ${call}: no reply from Telnyx within ${NOISE_SUPPRESSION_START_TIMEOUT_MS / 1000}s; streaming on: ${formatErrorMessage(err)}`
+          : `[telnyx] Noise suppression failed to start for ${call}; streaming without it: ${formatErrorMessage(err)}`,
+      );
+    }
+    try {
+      const streaming = issueStreamingFields();
+      if (!("stream_url" in streaming)) {
+        throw new Error("no realtime stream session was issued");
+      }
+      await this.api.request(`/calls/${input.providerCallId}/actions/streaming_start`, {
+        command_id: `openclaw-streaming-${input.callId}`,
+        ...streaming,
+      });
+    } catch (err) {
+      throw new CallNeedsHangupError(
+        `call answered but Telnyx streaming_start failed: ${formatErrorMessage(err)}`,
+        { cause: err },
+      );
+    }
+  }
+
   async playTts(input: PlayTtsInput): Promise<void> {
-    await this.apiRequest(`/calls/${input.providerCallId}/actions/speak`, {
+    await this.api.request(`/calls/${input.providerCallId}/actions/speak`, {
       command_id: crypto.randomUUID(),
       payload: input.text,
       voice: input.voice || "female",
@@ -318,31 +312,53 @@ export class TelnyxProvider implements VoiceCallProvider {
     });
   }
 
-  /**
-   * Start transcription (STT) via Telnyx.
-   */
   async startListening(input: StartListeningInput): Promise<void> {
-    await this.apiRequest(`/calls/${input.providerCallId}/actions/transcription_start`, {
+    await this.api.request(`/calls/${input.providerCallId}/actions/transcription_start`, {
       command_id: crypto.randomUUID(),
       language: input.language || "en",
     });
   }
 
-  /**
-   * Stop transcription via Telnyx.
-   */
   async stopListening(input: StopListeningInput): Promise<void> {
-    await this.apiRequest(
+    await this.api.request(
       `/calls/${input.providerCallId}/actions/transcription_stop`,
       { command_id: crypto.randomUUID() },
       { allowNotFound: true },
     );
   }
+
+  async getCallStatus(input: GetCallStatusInput): Promise<GetCallStatusResult> {
+    return this.api.getCallStatus<{ data?: { state?: string; is_alive?: boolean } }>(
+      `/calls/${input.providerCallId}`,
+      (data) => {
+        const status = data.data?.state ?? "unknown";
+        const isAlive = data.data?.is_alive;
+        return isAlive === undefined
+          ? { status, isTerminal: false, isUnknown: true }
+          : { status, isTerminal: !isAlive };
+      },
+    );
+  }
 }
 
-// -----------------------------------------------------------------------------
-// Telnyx-specific types
-// -----------------------------------------------------------------------------
+function buildTelnyxStreamingFields(
+  streamUrl: string | undefined,
+  streamAuthToken: string | undefined,
+): Record<string, unknown> {
+  if (!streamUrl) {
+    return {};
+  }
+  return {
+    stream_url: streamUrl,
+    stream_track: "inbound_track",
+    stream_codec: "PCMU",
+    stream_bidirectional_mode: "rtp",
+    stream_bidirectional_codec: "PCMU",
+    stream_bidirectional_sampling_rate: 8000,
+    stream_bidirectional_target_legs: "self",
+    ...(streamAuthToken ? { stream_auth_token: streamAuthToken } : {}),
+  };
+}
 
 interface TelnyxEvent {
   id?: string;
@@ -350,10 +366,19 @@ interface TelnyxEvent {
   payload?: {
     call_control_id?: string;
     client_state?: string;
+    direction?: string;
+    from?: string;
+    to?: string;
     text?: string;
     transcription?: string;
     is_final?: boolean;
     confidence?: number;
+    failure_reason?: string;
+    transcription_data?: {
+      transcript?: string;
+      is_final?: boolean;
+      confidence?: number;
+    };
     hangup_cause?: string;
     digit?: string;
     [key: string]: unknown;
@@ -363,9 +388,5 @@ interface TelnyxEvent {
 interface TelnyxCallResponse {
   data: {
     call_control_id: string;
-    call_leg_id: string;
-    call_session_id: string;
-    is_alive: boolean;
-    record_type: string;
   };
 }

@@ -1,7 +1,14 @@
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
+import { sanitizeTerminalText } from "../../../packages/terminal-core/src/safe-text.js";
+import { isRich, theme } from "../../../packages/terminal-core/src/theme.js";
+import { formatErrorMessage } from "../../infra/errors.js";
 import { defaultRuntime } from "../../runtime.js";
-import { isRich, theme } from "../../terminal/theme.js";
+import { getAsyncWorkSignal } from "../../shared/async-work-scope.js";
 import { runCommandWithRuntime } from "../cli-utils.js";
-import { unauthorizedHintForMessage } from "./rpc.js";
+import type { NodesRpcOpts } from "./types.js";
 
 export function getNodesTheme() {
   const rich = isRich();
@@ -16,15 +23,51 @@ export function getNodesTheme() {
   };
 }
 
+export function formatConnectionFlagReminder(opts: NodesRpcOpts): string | null {
+  const flags = [
+    normalizeOptionalString(opts.url) ? "--url" : null,
+    normalizeOptionalString(opts.token) ? "--token" : null,
+  ].filter((flag) => flag !== null);
+  return flags.length > 0
+    ? `Reuse the same connection option${flags.length === 1 ? "" : "s"} when rerunning: ${flags.join(", ")}.`
+    : null;
+}
+
 export function runNodesCommand(label: string, action: () => Promise<void>) {
   return runCommandWithRuntime(defaultRuntime, action, (err) => {
-    const message = String(err);
+    const message = formatErrorMessage(err);
     const { error, warn } = getNodesTheme();
-    defaultRuntime.error(error(`nodes ${label} failed: ${message}`));
-    const hint = unauthorizedHintForMessage(message);
-    if (hint) {
-      defaultRuntime.error(warn(hint));
+    defaultRuntime.error(error(sanitizeTerminalText(`nodes ${label} failed: ${message}`)));
+    const normalized = normalizeLowercaseStringOrEmpty(message);
+    if (
+      normalized.includes("unauthorizedclient") ||
+      normalized.includes("bridge client is not authorized") ||
+      normalized.includes("unsigned bridge clients are not allowed")
+    ) {
+      defaultRuntime.error(
+        warn(
+          "peekaboo bridge rejected the client. " +
+            "sign the peekaboo CLI (TeamID Y5PE65HELJ) or launch the host with " +
+            "PEEKABOO_ALLOW_UNSIGNED_SOCKET_CLIENTS=1 for local dev.",
+        ),
+      );
     }
     defaultRuntime.exit(1);
+  });
+}
+
+export function runNodesReadCommand(
+  label: string,
+  action: (signal?: AbortSignal) => Promise<void>,
+) {
+  const signal = getAsyncWorkSignal();
+  return runNodesCommand(label, async () => {
+    try {
+      await action(signal);
+    } catch (error) {
+      if (!signal?.aborted) {
+        throw error;
+      }
+    }
   });
 }

@@ -1,8 +1,5 @@
 export function normalizePhoneNumber(input?: string): string {
-  if (!input) {
-    return "";
-  }
-  return input.replace(/\D/g, "");
+  return input?.replace(/\D/g, "") ?? "";
 }
 
 export function isAllowlistedCaller(
@@ -12,8 +9,5 @@ export function isAllowlistedCaller(
   if (!normalizedFrom) {
     return false;
   }
-  return (allowFrom ?? []).some((num) => {
-    const normalizedAllow = normalizePhoneNumber(num);
-    return normalizedAllow !== "" && normalizedAllow === normalizedFrom;
-  });
+  return (allowFrom ?? []).some((num) => normalizePhoneNumber(num) === normalizedFrom);
 }

@@ -1,3 +1,11 @@
+import { consumeResponseBytes, decodeTextPrefix } from "@openclaw/normalization-core";
+import {
+  asFiniteNumber,
+  asPositiveFiniteNumber,
+  MAX_TIMER_TIMEOUT_SECONDS,
+  resolveIntegerOption,
+} from "@openclaw/normalization-core/number-coercion";
+import { pruneMapToMaxSize } from "../../infra/map-size.js";
 export type CacheEntry<T> = {
   value: T;
   expiresAt: number;
@@ -9,33 +17,37 @@ export const DEFAULT_CACHE_TTL_MINUTES = 15;
 const DEFAULT_CACHE_MAX_ENTRIES = 100;
 
 export function resolveTimeoutSeconds(value: unknown, fallback: number): number {
-  const parsed = typeof value === "number" && Number.isFinite(value) ? value : fallback;
-  return Math.max(1, Math.floor(parsed));
+  return resolveIntegerOption(value, fallback, { min: 1, max: MAX_TIMER_TIMEOUT_SECONDS });
+}
+
+export function resolvePositiveTimeoutSeconds(value: unknown, fallback: number): number {
+  return resolveTimeoutSeconds(asPositiveFiniteNumber(value), fallback);
 }
 
 export function resolveCacheTtlMs(value: unknown, fallbackMinutes: number): number {
-  const minutes =
-    typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : fallbackMinutes;
-  return Math.round(minutes * 60_000);
+  const minutes = asFiniteNumber(value);
+  return Math.round((minutes === undefined ? fallbackMinutes : Math.max(0, minutes)) * 60_000);
 }
 
 export function normalizeCacheKey(value: string): string {
-  return value.trim().toLowerCase();
+  return value.trim();
 }
 
 export function readCache<T>(
   cache: Map<string, CacheEntry<T>>,
   key: string,
+  ttlMs = Infinity,
 ): { value: T; cached: boolean } | null {
   const entry = cache.get(key);
-  if (!entry) {
+  if (!entry || ttlMs <= 0) {
     return null;
   }
-  if (Date.now() > entry.expiresAt) {
+  const now = Date.now();
+  if (now >= entry.expiresAt) {
     cache.delete(key);
     return null;
   }
-  return { value: entry.value, cached: true };
+  return now - entry.insertedAt < ttlMs ? { value: entry.value, cached: true } : null;
 }
 
 export function writeCache<T>(
@@ -44,52 +56,184 @@ export function writeCache<T>(
   value: T,
   ttlMs: number,
 ) {
-  if (ttlMs <= 0) {
+  if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
     return;
   }
-  if (cache.size >= DEFAULT_CACHE_MAX_ENTRIES) {
-    const oldest = cache.keys().next();
-    if (!oldest.done) {
-      cache.delete(oldest.value);
-    }
-  }
+  const now = Date.now();
+  pruneMapToMaxSize(cache, DEFAULT_CACHE_MAX_ENTRIES - 1);
   cache.set(key, {
     value,
-    expiresAt: Date.now() + ttlMs,
-    insertedAt: Date.now(),
+    expiresAt: now + ttlMs,
+    insertedAt: now,
   });
 }
 
-export function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-  if (timeoutMs <= 0) {
-    return signal ?? new AbortController().signal;
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  if (signal) {
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        controller.abort();
-      },
-      { once: true },
-    );
-  }
-  controller.signal.addEventListener(
-    "abort",
-    () => {
-      clearTimeout(timer);
-    },
-    { once: true },
-  );
-  return controller.signal;
+type ReadResponseTextResult = {
+  text: string;
+  truncated: boolean;
+  bytesRead: number;
+};
+
+const RESPONSE_CHARSET_SCAN_BYTES = 4096;
+const latin1Decoder = new TextDecoder("latin1");
+
+function normalizeCharset(value: string | undefined): string | undefined {
+  const normalized = value?.trim().replace(/^["']|["']$/g, "") ?? "";
+  return normalized && normalized.length <= 64 && /^[A-Za-z0-9._:-]+$/.test(normalized)
+    ? normalized
+    : undefined;
 }
 
-export async function readResponseText(res: Response): Promise<string> {
-  try {
-    return await res.text();
-  } catch {
-    return "";
+function readCharsetParam(value: string | null | undefined): string | undefined {
+  const match = /(?:^|;)\s*charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i.exec(value ?? "");
+  return normalizeCharset(match?.[1] ?? match?.[2] ?? match?.[3]);
+}
+
+function readAttribute(tag: string, name: string): string | undefined {
+  const target = name.toLowerCase();
+  for (const match of tag.matchAll(
+    /([A-Za-z0-9:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g,
+  )) {
+    if (match[1]?.toLowerCase() === target) {
+      return match[2] ?? match[3] ?? match[4] ?? "";
+    }
   }
+  return undefined;
+}
+
+function shouldSniffDocumentCharset(contentType: string | null): boolean {
+  const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase();
+  if (!mediaType) {
+    return true;
+  }
+  return (
+    mediaType === "text/html" ||
+    mediaType === "application/xhtml+xml" ||
+    mediaType === "text/xml" ||
+    mediaType === "application/xml" ||
+    mediaType.endsWith("+xml")
+  );
+}
+
+export function sniffCharset(contentType: string | null, bytes: Uint8Array): string | undefined {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return "utf-8";
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return "utf-16le";
+  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return "utf-16be";
+  }
+  const declaredCharset = readCharsetParam(contentType);
+  if (declaredCharset || !shouldSniffDocumentCharset(contentType)) {
+    return declaredCharset;
+  }
+  const documentCharset = sniffDocumentCharset(bytes);
+  try {
+    return documentCharset && new TextDecoder(documentCharset).encoding.startsWith("utf-16")
+      ? "utf-8"
+      : documentCharset;
+  } catch {
+    return documentCharset;
+  }
+}
+
+function sniffDocumentCharset(bytes: Uint8Array): string | undefined {
+  const head = latin1Decoder
+    .decode(bytes.subarray(0, Math.min(bytes.byteLength, RESPONSE_CHARSET_SCAN_BYTES)))
+    .replace(/<!--[\s\S]*?(?:--!?>|$)|<[A-Za-z!?/](?:"[^"]*"|'[^']*'|[^'">])*>/g, (tag) =>
+      tag.startsWith("<!--") ? " " : tag,
+    );
+  const xmlEncoding = /<\?xml\s+[^>]*\bencoding\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(head);
+  if (xmlEncoding) {
+    return normalizeCharset(xmlEncoding[1] ?? xmlEncoding[2]);
+  }
+
+  for (const match of head.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag = match[0];
+    const charset = normalizeCharset(readAttribute(tag, "charset"));
+    if (charset) {
+      return charset;
+    }
+    if (/^content-type$/i.test(readAttribute(tag, "http-equiv") ?? "")) {
+      const contentCharset = readCharsetParam(readAttribute(tag, "content"));
+      if (contentCharset) {
+        return contentCharset;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function decodeResponseBytes(res: Response, bytes: Uint8Array, truncated = false): string {
+  const charset = sniffCharset(res.headers.get("content-type"), bytes);
+  try {
+    return decodeTextPrefix(bytes, { encoding: charset ?? "utf-8", truncated });
+  } catch {
+    return decodeTextPrefix(bytes, { encoding: "utf-8", truncated });
+  }
+}
+
+export async function readResponseBytes(
+  res: Response,
+  options?: { maxBytes?: number },
+): Promise<{ bytes: Uint8Array; truncated: boolean; bytesRead: number }> {
+  const maxBytesRaw = asPositiveFiniteNumber(options?.maxBytes);
+  const maxBytes = maxBytesRaw === undefined ? undefined : Math.floor(maxBytesRaw);
+
+  const body = res.body;
+  if (maxBytes && body) {
+    const reader = body.getReader();
+    let bytesRead = 0;
+    let truncated = false;
+    const parts: Uint8Array[] = [];
+
+    try {
+      const result = await consumeResponseBytes({
+        maxBytes,
+        read: () => reader.read(),
+        onChunk: (chunk) => {
+          bytesRead += chunk.byteLength;
+          parts.push(chunk);
+        },
+        onLimit: () => undefined,
+      });
+      truncated = result.truncated;
+    } catch {
+      truncated = true;
+    } finally {
+      if (truncated) {
+        void reader.cancel().catch(() => undefined);
+      }
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+
+    const bytes =
+      parts.length === 1 && parts[0]?.byteLength === bytesRead
+        ? parts[0]
+        : Buffer.concat(parts, bytesRead);
+    return { bytes, truncated, bytesRead };
+  }
+
+  if (maxBytes) {
+    return { bytes: new Uint8Array(), truncated: false, bytesRead: 0 };
+  }
+
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  return {
+    bytes,
+    truncated: false,
+    bytesRead: bytes.byteLength,
+  };
+}
+
+export async function readResponseText(
+  res: Response,
+  options?: { maxBytes?: number },
+): Promise<ReadResponseTextResult> {
+  const { bytes, truncated, bytesRead } = await readResponseBytes(res, options);
+  return { text: decodeResponseBytes(res, bytes, truncated), truncated, bytesRead };
 }

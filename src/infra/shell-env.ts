@@ -1,97 +1,300 @@
-import { execFileSync } from "node:child_process";
+import {
+  type ExecFileSyncOptionsWithBufferEncoding,
+  execFileSync,
+  spawn,
+} from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  parseStrictNonNegativeInteger,
+  resolveTimerTimeoutMs,
+} from "@openclaw/normalization-core/number-coercion";
+import { killProcessTree } from "../process/kill-tree.js";
 import { isTruthyEnvValue } from "./env.js";
+import { formatErrorMessage } from "./errors.js";
+import { resolveExecutableFromPathEnv } from "./executable-path.js";
+import { sanitizeHostExecEnv } from "./host-env-security.js";
+import { LruCache } from "./lru-cache.js";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
+const DEFAULT_SHELL = "/bin/sh";
+const LOGIN_SHELL_ENV_COMMAND = "printf '\\0'; env -0";
 let lastAppliedKeys: string[] = [];
 let cachedShellPath: string | null | undefined;
+let cachedEtcShells: Set<string> | null | undefined;
+const LOGIN_SHELL_ENV_CACHE_LIMIT = 64;
+const loginShellEnvProbeCache = new LruCache<Array<[string, string]>>(LOGIN_SHELL_ENV_CACHE_LIMIT);
+const pendingShellPathProbes = new Map<string, Promise<string | null>>();
+type LoginShellEnvProbePurpose = "environment-import" | "path";
+
+function resolveShellExecEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const execEnv = sanitizeHostExecEnv({ baseEnv: env });
+
+  const home = os.homedir().trim();
+  if (home) {
+    execEnv.HOME = home;
+  } else {
+    delete execEnv.HOME;
+  }
+
+  delete execEnv.ZDOTDIR;
+  return execEnv;
+}
+
+function resolveTimeoutMs(timeoutMs: number | undefined): number {
+  return resolveTimerTimeoutMs(timeoutMs, DEFAULT_TIMEOUT_MS, 0);
+}
+
+function readEtcShells(): Set<string> | null {
+  if (cachedEtcShells !== undefined) {
+    return cachedEtcShells;
+  }
+  try {
+    const raw = fs.readFileSync("/etc/shells", "utf8");
+    const entries = raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#") && path.isAbsolute(line));
+    cachedEtcShells = new Set(entries);
+  } catch {
+    cachedEtcShells = null;
+  }
+  return cachedEtcShells;
+}
+
+function isTrustedShellPath(shell: string): boolean {
+  if (!path.isAbsolute(shell)) {
+    return false;
+  }
+  const normalized = path.normalize(shell);
+  if (normalized !== shell) {
+    return false;
+  }
+
+  const registeredShells = readEtcShells();
+  return registeredShells?.has(shell) === true;
+}
 
 function resolveShell(env: NodeJS.ProcessEnv): string {
   const shell = env.SHELL?.trim();
-  return shell && shell.length > 0 ? shell : "/bin/sh";
+  if (shell && isTrustedShellPath(shell)) {
+    return shell;
+  }
+  return DEFAULT_SHELL;
+}
+
+type LoginShellExecParams = {
+  shell: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  purpose: LoginShellEnvProbePurpose;
+};
+
+function createLoginShellExecSpec(params: LoginShellExecParams) {
+  const useInteractiveBash =
+    params.purpose === "environment-import" && path.basename(params.shell) === "bash";
+  const args = useInteractiveBash
+    ? ["-lic", LOGIN_SHELL_ENV_COMMAND]
+    : ["-l", "-c", LOGIN_SHELL_ENV_COMMAND];
+  const options: ExecFileSyncOptionsWithBufferEncoding & {
+    detached: true;
+    maxBuffer: number;
+    timeout: number;
+    stdio: ["ignore", "pipe", "pipe"];
+  } = {
+    encoding: "buffer",
+    timeout: params.timeoutMs,
+    maxBuffer: DEFAULT_MAX_BUFFER_BYTES,
+    env: params.env,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  };
+  return { shell: params.shell, args, options };
+}
+
+function execLoginShellEnvZeroAsync(params: LoginShellExecParams): Promise<Buffer> {
+  const { shell, args, options } = createLoginShellExecSpec(params);
+  return new Promise((resolve, reject) => {
+    let exited = false;
+    let outputTimeout: ReturnType<typeof setTimeout> | undefined;
+    const child = spawn(shell, args, options);
+    const discardOutput = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const stdout: Buffer[] = [];
+    let outputBytes = 0;
+    let overflow = false;
+    const checkBuffer = (bytes: number) => {
+      outputBytes += bytes;
+      if (!overflow && outputBytes > options.maxBuffer) {
+        overflow = true;
+        discardOutput();
+        child.kill();
+      }
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      checkBuffer(chunk.length);
+      if (!overflow) {
+        stdout.push(chunk);
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      checkBuffer(chunk.length);
+    });
+    child.once("error", (error) => {
+      clearTimeout(outputTimeout);
+      discardOutput();
+      reject(error);
+    });
+    if (options.timeout > 0) {
+      outputTimeout = setTimeout(() => {
+        reject(new Error("Login-shell environment check timed out"));
+        discardOutput();
+        if (!exited && child.pid !== undefined) {
+          killProcessTree(child.pid, { detached: true, force: true });
+        }
+      }, options.timeout);
+    }
+    child.once("exit", () => {
+      exited = true;
+      if (child.killed) {
+        discardOutput();
+      }
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(outputTimeout);
+      if (overflow || child.killed || signal || code !== 0) {
+        reject(new Error("Login-shell environment check failed"));
+      } else {
+        resolve(Buffer.concat(stdout));
+      }
+    });
+  });
 }
 
 function parseShellEnv(stdout: Buffer): Map<string, string> {
   const shellEnv = new Map<string, string>();
-  const parts = stdout.toString("utf8").split("\0");
+  const frameEnd = stdout.indexOf(0);
+  if (frameEnd < 0) {
+    return shellEnv;
+  }
+  const parts = stdout
+    .subarray(frameEnd + 1)
+    .toString("utf8")
+    .split("\0");
   for (const part of parts) {
-    if (!part) {
-      continue;
-    }
     const eq = part.indexOf("=");
     if (eq <= 0) {
       continue;
     }
-    const key = part.slice(0, eq);
-    const value = part.slice(eq + 1);
-    if (!key) {
-      continue;
-    }
-    shellEnv.set(key, value);
+    shellEnv.set(part.slice(0, eq), part.slice(eq + 1));
   }
   return shellEnv;
 }
 
-export type ShellEnvFallbackResult =
-  | { ok: true; applied: string[]; skippedReason?: never }
-  | { ok: true; applied: []; skippedReason: "already-has-keys" | "disabled" }
-  | { ok: false; error: string; applied: [] };
+function createLoginShellEnvCacheKey(
+  params: Omit<LoginShellExecParams, "env"> & {
+    execEnv: NodeJS.ProcessEnv;
+  },
+): string {
+  const startupEnvEntries = Object.entries(params.execEnv)
+    .filter(([key]) => {
+      if (
+        key === "HOME" ||
+        key === "PATH" ||
+        key === "TERM" ||
+        key === "LANG" ||
+        key === "LC_ALL" ||
+        key === "LC_CTYPE" ||
+        key === "USER" ||
+        key === "LOGNAME" ||
+        key === "TMPDIR"
+      ) {
+        return true;
+      }
+      return key.startsWith("XDG_") || key.startsWith("OPENCLAW_");
+    })
+    .toSorted(([left], [right]) => left.localeCompare(right));
+  return JSON.stringify([params.shell, params.timeoutMs, params.purpose, startupEnvEntries]);
+}
 
-export type ShellEnvFallbackOptions = {
-  enabled: boolean;
-  env: NodeJS.ProcessEnv;
+type LoginShellEnvProbeResult =
+  | { ok: true; shellEnv: Map<string, string> }
+  | { ok: false; error: string };
+
+function prepareLoginShellEnvProbe(
+  params: Parameters<typeof getShellPathFromLoginShell>[0] & { purpose: LoginShellEnvProbePurpose },
+) {
+  const request: LoginShellExecParams = {
+    timeoutMs: resolveTimeoutMs(params.timeoutMs),
+    shell: resolveShell(params.env),
+    env: resolveShellExecEnv(params.env),
+    purpose: params.purpose,
+  };
+  const cacheKey = createLoginShellEnvCacheKey({
+    ...request,
+    execEnv: request.env,
+  });
+  return { request, cacheKey };
+}
+
+function probeLoginShellEnv(
+  params: Parameters<typeof getShellPathFromLoginShell>[0] & { purpose: LoginShellEnvProbePurpose },
+): LoginShellEnvProbeResult {
+  if (process.platform === "win32") {
+    return { ok: true, shellEnv: new Map() };
+  }
+
+  const { request, cacheKey } = prepareLoginShellEnvProbe(params);
+  const cache = params.purpose === "environment-import" ? loginShellEnvProbeCache : undefined;
+  const cached = cache?.get(cacheKey);
+  if (cached) {
+    return { ok: true, shellEnv: new Map(cached) };
+  }
+
+  try {
+    const spec = createLoginShellExecSpec(request);
+    const stdout = execFileSync(spec.shell, spec.args, spec.options);
+    const shellEnv = parseShellEnv(stdout);
+    cache?.set(cacheKey, [...shellEnv.entries()]);
+    return { ok: true, shellEnv };
+  } catch (err) {
+    return { ok: false, error: formatErrorMessage(err) };
+  }
+}
+
+type ShellEnvFallbackOptions = Parameters<typeof getShellPathFromLoginShell>[0] & {
   expectedKeys: string[];
   logger?: Pick<typeof console, "warn">;
-  timeoutMs?: number;
-  exec?: typeof execFileSync;
 };
 
-export function loadShellEnvFallback(opts: ShellEnvFallbackOptions): ShellEnvFallbackResult {
+export function loadShellEnvFallback(opts: ShellEnvFallbackOptions): string[] {
   const logger = opts.logger ?? console;
-  const exec = opts.exec ?? execFileSync;
 
-  if (!opts.enabled) {
+  const missingExpectedKeys = opts.expectedKeys.filter((key) => !Object.hasOwn(opts.env, key));
+  if (missingExpectedKeys.length === 0) {
     lastAppliedKeys = [];
-    return { ok: true, applied: [], skippedReason: "disabled" };
+    return [];
   }
 
-  const hasAnyKey = opts.expectedKeys.some((key) => Boolean(opts.env[key]?.trim()));
-  if (hasAnyKey) {
+  const probe = probeLoginShellEnv({
+    env: opts.env,
+    timeoutMs: opts.timeoutMs,
+    purpose: "environment-import",
+  });
+  if (!probe.ok) {
+    logger.warn(`[openclaw] shell env fallback failed: ${probe.error}`);
     lastAppliedKeys = [];
-    return { ok: true, applied: [], skippedReason: "already-has-keys" };
+    return [];
   }
-
-  const timeoutMs =
-    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
-      ? Math.max(0, opts.timeoutMs)
-      : DEFAULT_TIMEOUT_MS;
-
-  const shell = resolveShell(opts.env);
-
-  let stdout: Buffer;
-  try {
-    stdout = exec(shell, ["-l", "-c", "env -0"], {
-      encoding: "buffer",
-      timeout: timeoutMs,
-      maxBuffer: DEFAULT_MAX_BUFFER_BYTES,
-      env: opts.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    logger.warn(`[openclaw] shell env fallback failed: ${msg}`);
-    lastAppliedKeys = [];
-    return { ok: false, error: msg, applied: [] };
-  }
-
-  const shellEnv = parseShellEnv(stdout);
 
   const applied: string[] = [];
-  for (const key of opts.expectedKeys) {
-    if (opts.env[key]?.trim()) {
-      continue;
-    }
-    const value = shellEnv.get(key);
+  for (const key of missingExpectedKeys) {
+    const value = probe.shellEnv.get(key);
     if (!value?.trim()) {
       continue;
     }
@@ -100,7 +303,7 @@ export function loadShellEnvFallback(opts: ShellEnvFallbackOptions): ShellEnvFal
   }
 
   lastAppliedKeys = applied;
-  return { ok: true, applied };
+  return applied;
 }
 
 export function shouldEnableShellEnvFallback(env: NodeJS.ProcessEnv): boolean {
@@ -116,17 +319,16 @@ export function resolveShellEnvFallbackTimeoutMs(env: NodeJS.ProcessEnv): number
   if (!raw) {
     return DEFAULT_TIMEOUT_MS;
   }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed)) {
+  const parsed = parseStrictNonNegativeInteger(raw);
+  if (parsed === undefined) {
     return DEFAULT_TIMEOUT_MS;
   }
-  return Math.max(0, parsed);
+  return resolveTimeoutMs(parsed);
 }
 
 export function getShellPathFromLoginShell(opts: {
   env: NodeJS.ProcessEnv;
   timeoutMs?: number;
-  exec?: typeof execFileSync;
 }): string | null {
   if (cachedShellPath !== undefined) {
     return cachedShellPath;
@@ -136,37 +338,96 @@ export function getShellPathFromLoginShell(opts: {
     return cachedShellPath;
   }
 
-  const exec = opts.exec ?? execFileSync;
-  const timeoutMs =
-    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
-      ? Math.max(0, opts.timeoutMs)
-      : DEFAULT_TIMEOUT_MS;
-  const shell = resolveShell(opts.env);
-
-  let stdout: Buffer;
-  try {
-    stdout = exec(shell, ["-l", "-c", "env -0"], {
-      encoding: "buffer",
-      timeout: timeoutMs,
-      maxBuffer: DEFAULT_MAX_BUFFER_BYTES,
-      env: opts.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch {
-    cachedShellPath = null;
-    return cachedShellPath;
+  const probe = probeLoginShellEnv({
+    env: opts.env,
+    timeoutMs: opts.timeoutMs,
+    purpose: "path",
+  });
+  if (!probe.ok) {
+    return null;
   }
 
-  const shellEnv = parseShellEnv(stdout);
-  const shellPath = shellEnv.get("PATH")?.trim();
-  cachedShellPath = shellPath && shellPath.length > 0 ? shellPath : null;
+  const shellPath = probe.shellEnv.get("PATH")?.trim();
+  cachedShellPath = shellPath || null;
   return cachedShellPath;
 }
 
-export function resetShellPathCacheForTests(): void {
-  cachedShellPath = undefined;
+export function prepareShellPathFromLoginShell(
+  opts: Parameters<typeof getShellPathFromLoginShell>[0],
+): Promise<string | null> {
+  if (cachedShellPath !== undefined) {
+    return Promise.resolve(cachedShellPath);
+  }
+  if (process.platform === "win32") {
+    cachedShellPath = null;
+    return Promise.resolve(null);
+  }
+  const { request, cacheKey } = prepareLoginShellEnvProbe({ ...opts, purpose: "path" });
+  const pending = pendingShellPathProbes.get(cacheKey);
+  if (pending) {
+    return pending;
+  }
+  const probe = execLoginShellEnvZeroAsync(request).then(parseShellEnv);
+  const result = probe
+    .then((shellEnv) => {
+      if (cachedShellPath === undefined) {
+        cachedShellPath = shellEnv.get("PATH")?.trim() || null;
+      }
+      return cachedShellPath;
+    })
+    .catch(() => cachedShellPath ?? null)
+    .finally(() => pendingShellPathProbes.delete(cacheKey));
+  pendingShellPathProbes.set(cacheKey, result);
+  return result;
+}
+
+type UserShellExecutableResolution = {
+  executable: string;
+  pathEnv?: string;
+};
+
+export function resolveExecutableFromUserShellPath(
+  executable: string,
+  opts: Parameters<typeof getShellPathFromLoginShell>[0] & {
+    pathEnv?: string;
+    includeExtensionless?: boolean;
+    strategy: "fallback" | "prefer";
+  },
+): UserShellExecutableResolution | undefined {
+  const direct = resolveExecutableFromPathEnv(
+    executable,
+    opts.pathEnv ?? opts.env.PATH ?? opts.env.Path ?? "",
+    opts.env,
+    { includeExtensionless: opts.includeExtensionless },
+  );
+  if (direct && opts.strategy === "fallback") {
+    return { executable: direct };
+  }
+  const shellPath = getShellPathFromLoginShell({
+    env: opts.env,
+    timeoutMs: opts.timeoutMs,
+  });
+  if (!shellPath) {
+    return direct ? { executable: direct } : undefined;
+  }
+  const resolved = resolveExecutableFromPathEnv(executable, shellPath, opts.env, {
+    includeExtensionless: opts.includeExtensionless,
+  });
+  if (resolved) {
+    return { executable: resolved, pathEnv: shellPath };
+  }
+  return direct ? { executable: direct } : undefined;
+}
+
+export function isShellEnvAppliedKey(key: string): boolean {
+  return lastAppliedKeys.includes(key);
 }
 
 export function getShellEnvAppliedKeys(): string[] {
   return [...lastAppliedKeys];
+}
+
+export function clearShellEnvAppliedKeys(keys: readonly string[]): void {
+  const removed = new Set(keys);
+  lastAppliedKeys = lastAppliedKeys.filter((key) => !removed.has(key));
 }

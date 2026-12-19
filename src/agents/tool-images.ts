@@ -1,194 +1,336 @@
-import type { AgentToolResult } from "@mariozechner/pi-agent-core";
-import type { ImageContent } from "@mariozechner/pi-ai";
+import { createHash } from "node:crypto";
+import { canonicalizeBase64, estimateBase64DecodedBytes } from "@openclaw/media-core/base64";
+import { formatByteSize, resolveIntegerOption } from "@openclaw/normalization-core";
+import { LruCache } from "../infra/lru-cache.js";
+import type { ImageContent } from "../llm/types.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import { getImageMetadata, resizeToJpeg } from "../media/image-ops.js";
+import { readImageMetadataFromHeader } from "../media/image-header-metadata.js";
+import * as imageOps from "../media/image-ops.js";
+import { MAX_IMAGE_DOWNSCALE_SOURCE_PIXELS } from "../media/image-processor-config.js";
+import { isTextContentBlock } from "./content-blocks.js";
+import {
+  DEFAULT_IMAGE_MAX_BYTES,
+  DEFAULT_IMAGE_MAX_DIMENSION_PX,
+  type ImageSanitizationLimits,
+} from "./image-sanitization.js";
+import type { AgentToolResult } from "./runtime/index.js";
 
 type ToolContentBlock = AgentToolResult<unknown>["content"][number];
 type ImageContentBlock = Extract<ToolContentBlock, { type: "image" }>;
-type TextContentBlock = Extract<ToolContentBlock, { type: "text" }>;
 
-// Anthropic Messages API limitations (observed in OpenClaw sessions):
-// - Images over ~2000px per side can fail in multi-image requests.
-// - Images over 5MB are rejected by the API.
-//
-// To keep sessions resilient (and avoid "silent" WhatsApp non-replies), we auto-downscale
-// and recompress base64 image blocks when they exceed these limits.
-const MAX_IMAGE_DIMENSION_PX = 2000;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export type ImageOmissionReason =
+  | "invalid image payload"
+  | "image size limit exceeded"
+  | "image processing failed";
+
+type ToolImageSanitizationOptions = ImageSanitizationLimits & {
+  verifyDecodability?: boolean;
+  onOmission?: (reason: ImageOmissionReason) => void;
+};
+
+export const MAX_IMAGE_INPUT_BYTES = 10 * 1024 * 1024;
 const log = createSubsystemLogger("agents/tool-images");
+const verifiedImageOutcomes = new LruCache<string | null>(4096, {
+  maxBytes: 16 * 1024 * 1024,
+  sizeOf: (replacement) => 128 + (replacement?.length ?? 0),
+});
 
-function isImageBlock(block: unknown): block is ImageContentBlock {
-  if (!block || typeof block !== "object") {
-    return false;
+type PreparedImage = {
+  data: string;
+  mimeType: string;
+  canonicalData?: string;
+  omission?: { reason: ImageOmissionReason; message: string };
+  digest?: string;
+};
+const preparedImages = new WeakMap<ImageContentBlock, PreparedImage>();
+
+function prepareImage(block: ImageContentBlock): PreparedImage {
+  const cached = preparedImages.get(block);
+  if (cached?.data === block.data && cached.mimeType === block.mimeType) {
+    return cached;
   }
-  const rec = block as Record<string, unknown>;
-  return rec.type === "image" && typeof rec.data === "string" && typeof rec.mimeType === "string";
+  const prepared: PreparedImage = { data: block.data, mimeType: block.mimeType };
+  if (estimateBase64DecodedBytes(block.data) > MAX_IMAGE_INPUT_BYTES) {
+    prepared.omission = {
+      reason: "image size limit exceeded",
+      message: `omitted image payload: image exceeds input size limit (${formatBytesShort(MAX_IMAGE_INPUT_BYTES)})`,
+    };
+  } else {
+    const data = block.data.trim();
+    const canonicalData = data ? canonicalizeBase64(data) : undefined;
+    if (!canonicalData) {
+      prepared.omission = {
+        reason: "invalid image payload",
+        message: data ? "omitted image payload: invalid base64" : "omitted empty image payload",
+      };
+    } else if (canonicalData !== block.data) {
+      prepared.canonicalData = canonicalData;
+    }
+  }
+  preparedImages.set(block, prepared);
+  return prepared;
 }
 
-function isTextBlock(block: unknown): block is TextContentBlock {
-  if (!block || typeof block !== "object") {
-    return false;
-  }
-  const rec = block as Record<string, unknown>;
-  return rec.type === "text" && typeof rec.text === "string";
+function isImageTypeBlock(block: unknown): block is Record<string, unknown> & { type: "image" } {
+  return (
+    Boolean(block) && typeof block === "object" && (block as { type?: unknown }).type === "image"
+  );
+}
+
+function isImageBlock(block: unknown): block is ImageContentBlock {
+  return (
+    isImageTypeBlock(block) && typeof block.data === "string" && typeof block.mimeType === "string"
+  );
 }
 
 function inferMimeTypeFromBase64(base64: string): string | undefined {
-  const trimmed = base64.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  if (trimmed.startsWith("/9j/")) {
+  if (base64.startsWith("/9j/")) {
     return "image/jpeg";
   }
-  if (trimmed.startsWith("iVBOR")) {
+  if (base64.startsWith("iVBOR")) {
     return "image/png";
   }
-  if (trimmed.startsWith("R0lGOD")) {
+  if (base64.startsWith("R0lGOD")) {
     return "image/gif";
   }
   return undefined;
 }
 
-async function resizeImageBase64IfNeeded(params: {
-  base64: string;
-  mimeType: string;
-  maxDimensionPx: number;
-  maxBytes: number;
+function imageWithinLimits(
+  buffer: Buffer,
+  metadata: imageOps.ImageMetadata | null,
+  maxDimensionPx: number,
+  maxBytes: number,
+  maxInputPixels: number,
+): boolean {
+  return (
+    metadata !== null &&
+    metadata.width > 0 &&
+    metadata.height > 0 &&
+    buffer.byteLength <= maxBytes &&
+    metadata.width <= maxDimensionPx &&
+    metadata.height <= maxDimensionPx &&
+    metadata.width * metadata.height <= maxInputPixels
+  );
+}
+
+function formatBytesShort(bytes: number): string {
+  return formatByteSize(bytes, {
+    style: "legacy-binary",
+    maxUnit: "mega",
+    separator: "",
+    fractionDigits: (_value, unit) => (unit === "mega" ? 2 : unit === "kilo" ? 1 : 0),
+  });
+}
+
+function fileNameFromPathLike(pathLike: string): string | undefined {
+  const value = pathLike.trim();
+  if (!value) {
+    return undefined;
+  }
+
+  const url = URL.parse(value);
+  if (url) {
+    return url.pathname.split("/").findLast(Boolean);
+  }
+
+  return value.replaceAll("\\", "/").split("/").findLast(Boolean);
+}
+
+function inferImageFileName(params: {
+  block: ImageContentBlock;
   label?: string;
-}): Promise<{
-  base64: string;
-  mimeType: string;
-  resized: boolean;
-  width?: number;
-  height?: number;
-}> {
-  const buf = Buffer.from(params.base64, "base64");
-  const meta = await getImageMetadata(buf);
-  const width = meta?.width;
-  const height = meta?.height;
-  const overBytes = buf.byteLength > params.maxBytes;
-  const hasDimensions = typeof width === "number" && typeof height === "number";
-  if (
-    hasDimensions &&
-    !overBytes &&
-    width <= params.maxDimensionPx &&
-    height <= params.maxDimensionPx
-  ) {
-    return {
-      base64: params.base64,
-      mimeType: params.mimeType,
-      resized: false,
-      width,
-      height,
-    };
-  }
-  if (
-    hasDimensions &&
-    (width > params.maxDimensionPx || height > params.maxDimensionPx || overBytes)
-  ) {
-    log.warn("Image exceeds limits; resizing", {
-      label: params.label,
-      width,
-      height,
-      maxDimensionPx: params.maxDimensionPx,
-      maxBytes: params.maxBytes,
-    });
-  }
-
-  const qualities = [85, 75, 65, 55, 45, 35];
-  const maxDim = hasDimensions ? Math.max(width ?? 0, height ?? 0) : params.maxDimensionPx;
-  const sideStart = maxDim > 0 ? Math.min(params.maxDimensionPx, maxDim) : params.maxDimensionPx;
-  const sideGrid = [sideStart, 1800, 1600, 1400, 1200, 1000, 800]
-    .map((v) => Math.min(params.maxDimensionPx, v))
-    .filter((v, i, arr) => v > 0 && arr.indexOf(v) === i)
-    .toSorted((a, b) => b - a);
-
-  let smallest: { buffer: Buffer; size: number } | null = null;
-  for (const side of sideGrid) {
-    for (const quality of qualities) {
-      const out = await resizeToJpeg({
-        buffer: buf,
-        maxSide: side,
-        quality,
-        withoutEnlargement: true,
-      });
-      if (!smallest || out.byteLength < smallest.size) {
-        smallest = { buffer: out, size: out.byteLength };
-      }
-      if (out.byteLength <= params.maxBytes) {
-        log.info("Image resized", {
-          label: params.label,
-          width,
-          height,
-          maxDimensionPx: params.maxDimensionPx,
-          maxBytes: params.maxBytes,
-          originalBytes: buf.byteLength,
-          resizedBytes: out.byteLength,
-          quality,
-          side,
-        });
-        return {
-          base64: out.toString("base64"),
-          mimeType: "image/jpeg",
-          resized: true,
-          width,
-          height,
-        };
-      }
+}): string | undefined {
+  const explicitKeys = ["fileName", "filename", "path", "url"] as const;
+  for (const key of explicitKeys) {
+    const raw = Reflect.get(params.block, key);
+    if (typeof raw !== "string") {
+      continue;
+    }
+    const candidate = fileNameFromPathLike(raw);
+    if (candidate) {
+      return candidate;
     }
   }
 
-  const best = smallest?.buffer ?? buf;
-  const maxMb = (params.maxBytes / (1024 * 1024)).toFixed(0);
-  const gotMb = (best.byteLength / (1024 * 1024)).toFixed(2);
-  throw new Error(`Image could not be reduced below ${maxMb}MB (got ${gotMb}MB)`);
+  const name = Reflect.get(params.block, "name");
+  if (typeof name === "string" && name.trim().length > 0) {
+    return name.trim();
+  }
+
+  if (params.label?.startsWith("read:")) {
+    return fileNameFromPathLike(params.label.slice("read:".length));
+  }
+  return undefined;
+}
+
+async function verifyImageDecodability(buffer: Buffer): Promise<boolean> {
+  try {
+    await imageOps.resizeToJpeg({ buffer, maxSide: 1, quality: 1, withoutEnlargement: true });
+    return true;
+  } catch (err) {
+    if (!imageOps.isImageProcessorUnavailableError(err)) {
+      throw err;
+    }
+    return false;
+  }
 }
 
 export async function sanitizeContentBlocksImages(
   blocks: ToolContentBlock[],
   label: string,
-  opts: { maxDimensionPx?: number; maxBytes?: number } = {},
+  opts: ToolImageSanitizationOptions = {},
 ): Promise<ToolContentBlock[]> {
-  const maxDimensionPx = Math.max(opts.maxDimensionPx ?? MAX_IMAGE_DIMENSION_PX, 1);
-  const maxBytes = Math.max(opts.maxBytes ?? MAX_IMAGE_BYTES, 1);
+  const maxDimensionPx = resolveIntegerOption(opts.maxDimensionPx, DEFAULT_IMAGE_MAX_DIMENSION_PX, {
+    min: 1,
+  });
+  const maxBytes = resolveIntegerOption(opts.maxBytes, DEFAULT_IMAGE_MAX_BYTES, { min: 1 });
   const out: ToolContentBlock[] = [];
-
+  const omit = (reason: ImageOmissionReason, message: string) => {
+    out.push({ type: "text", text: `[${label}] ${message}` });
+    opts.onOmission?.(reason);
+  };
   for (const block of blocks) {
     if (!isImageBlock(block)) {
+      if (isImageTypeBlock(block)) {
+        omit("invalid image payload", "omitted image payload: missing data or mimeType");
+        continue;
+      }
       out.push(block);
       continue;
     }
 
-    const data = block.data.trim();
-    if (!data) {
-      out.push({
-        type: "text",
-        text: `[${label}] omitted empty image payload`,
-      } satisfies TextContentBlock);
+    const prepared = prepareImage(block);
+    if (prepared.omission) {
+      omit(prepared.omission.reason, prepared.omission.message);
       continue;
     }
-
+    const canonicalData = prepared.canonicalData ?? prepared.data;
+    let failureReason: ImageOmissionReason = "image processing failed";
     try {
-      const inferredMimeType = inferMimeTypeFromBase64(data);
+      const inferredMimeType = inferMimeTypeFromBase64(canonicalData);
       const mimeType = inferredMimeType ?? block.mimeType;
-      const resized = await resizeImageBase64IfNeeded({
-        base64: data,
-        mimeType,
-        maxDimensionPx,
-        maxBytes,
-        label,
-      });
-      out.push({
-        ...block,
-        data: resized.base64,
-        mimeType: resized.resized ? resized.mimeType : mimeType,
-      });
+      const fileName = inferImageFileName({ block, label });
+      const verifyDecodability = opts.verifyDecodability;
+      const resized = await (async (): Promise<{ base64: string; mimeType: string }> => {
+        const cacheKey = verifyDecodability
+          ? `${(prepared.digest ??= createHash("sha256").update(canonicalData).digest("base64url"))}:${maxDimensionPx}:${maxBytes}`
+          : undefined;
+        const cached = cacheKey === undefined ? undefined : verifiedImageOutcomes.get(cacheKey);
+        if (cached !== undefined) {
+          return cached === null
+            ? { base64: canonicalData, mimeType }
+            : { base64: cached, mimeType: "image/jpeg" };
+        }
+        const buf = Buffer.from(canonicalData, "base64");
+        const meta = readImageMetadataFromHeader(buf) ?? (await imageOps.getImageMetadata(buf));
+        const overBytes = buf.byteLength > maxBytes;
+        const overDimensions =
+          meta !== null && (meta.width > maxDimensionPx || meta.height > maxDimensionPx);
+        if (
+          imageWithinLimits(buf, meta, maxDimensionPx, maxBytes, imageOps.MAX_IMAGE_INPUT_PIXELS)
+        ) {
+          if (cacheKey !== undefined && (await verifyImageDecodability(buf))) {
+            verifiedImageOutcomes.set(cacheKey, null);
+          }
+          return {
+            base64: canonicalData,
+            mimeType,
+          };
+        }
+
+        const maxDim = meta ? Math.max(meta.width, meta.height) : maxDimensionPx;
+        const sideStart = maxDim > 0 ? Math.min(maxDimensionPx, maxDim) : maxDimensionPx;
+        const sideGrid = imageOps.buildImageResizeSideGrid(maxDimensionPx, sideStart);
+
+        const sourcePixels = meta ? `${meta.width}x${meta.height}px` : "unknown";
+        const sourceWithFile = fileName ? `${fileName} ${sourcePixels}` : sourcePixels;
+        const sourceDetails = {
+          label,
+          fileName,
+          sourceMimeType: mimeType,
+          sourceWidth: meta?.width,
+          sourceHeight: meta?.height,
+          sourceBytes: buf.byteLength,
+        };
+        let smallestSize: number | undefined;
+        for (const side of sideGrid) {
+          for (const quality of imageOps.IMAGE_REDUCE_QUALITY_STEPS) {
+            const candidateBuffer = await imageOps.resizeToJpeg({
+              buffer: buf,
+              maxSide: side,
+              quality,
+              withoutEnlargement: true,
+              maxInputPixels: MAX_IMAGE_DOWNSCALE_SOURCE_PIXELS,
+            });
+            if (smallestSize === undefined || candidateBuffer.byteLength < smallestSize) {
+              smallestSize = candidateBuffer.byteLength;
+            }
+            if (candidateBuffer.byteLength <= maxBytes) {
+              const byteReductionPct =
+                buf.byteLength > 0
+                  ? Number(
+                      (
+                        ((buf.byteLength - candidateBuffer.byteLength) / buf.byteLength) *
+                        100
+                      ).toFixed(1),
+                    )
+                  : 0;
+              log.info(
+                `Image resized to fit limits: ${sourceWithFile} ${formatBytesShort(buf.byteLength)} -> ${formatBytesShort(candidateBuffer.byteLength)} (${byteReductionPct < 0 ? "+" : ""}${-byteReductionPct}%)`,
+                {
+                  ...sourceDetails,
+                  maxBytes,
+                  maxDimensionPx,
+                  triggerOverBytes: overBytes,
+                  triggerOverDimensions: overDimensions,
+                  outputMimeType: "image/jpeg",
+                  outputBytes: candidateBuffer.byteLength,
+                  outputQuality: quality,
+                  outputMaxSide: side,
+                  byteReductionPct,
+                },
+              );
+              const replacementBase64 = candidateBuffer.toString("base64");
+              if (cacheKey !== undefined) {
+                verifiedImageOutcomes.set(cacheKey, replacementBase64);
+              }
+              return { base64: replacementBase64, mimeType: "image/jpeg" };
+            }
+          }
+        }
+
+        const bestSize = smallestSize ?? buf.byteLength;
+        log.warn(
+          `Image resize failed to fit limits: ${sourceWithFile} best=${formatBytesShort(bestSize)} limit=${formatBytesShort(maxBytes)}`,
+          {
+            ...sourceDetails,
+            maxDimensionPx,
+            maxBytes,
+            smallestCandidateBytes: bestSize,
+            triggerOverBytes: overBytes,
+            triggerOverDimensions: overDimensions,
+          },
+        );
+        failureReason = "image size limit exceeded";
+        throw new Error(
+          `Image could not be reduced below ${formatBytesShort(maxBytes)} (got ${formatBytesShort(bestSize)})`,
+        );
+      })();
+      const sanitized =
+        resized.base64 === block.data && resized.mimeType === block.mimeType
+          ? block
+          : { ...block, data: resized.base64, mimeType: resized.mimeType };
+      if (resized.base64 === canonicalData) {
+        preparedImages.set(sanitized, {
+          data: resized.base64,
+          mimeType: resized.mimeType,
+          digest: prepared.digest,
+        });
+      }
+      out.push(sanitized);
     } catch (err) {
-      out.push({
-        type: "text",
-        text: `[${label}] omitted image payload: ${String(err)}`,
-      } satisfies TextContentBlock);
+      omit(failureReason, `omitted image payload: ${String(err)}`);
     }
   }
 
@@ -198,7 +340,7 @@ export async function sanitizeContentBlocksImages(
 export async function sanitizeImageBlocks(
   images: ImageContent[],
   label: string,
-  opts: { maxDimensionPx?: number; maxBytes?: number } = {},
+  opts: ToolImageSanitizationOptions = {},
 ): Promise<{ images: ImageContent[]; dropped: number }> {
   if (images.length === 0) {
     return { images, dropped: 0 };
@@ -211,10 +353,10 @@ export async function sanitizeImageBlocks(
 export async function sanitizeToolResultImages(
   result: AgentToolResult<unknown>,
   label: string,
-  opts: { maxDimensionPx?: number; maxBytes?: number } = {},
+  opts: ImageSanitizationLimits = {},
 ): Promise<AgentToolResult<unknown>> {
-  const content = Array.isArray(result.content) ? result.content : [];
-  if (!content.some((b) => isImageBlock(b) || isTextBlock(b))) {
+  const content = result.content;
+  if (!content.some((block) => isImageTypeBlock(block) || isTextContentBlock(block))) {
     return result;
   }
 

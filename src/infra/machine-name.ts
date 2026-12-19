@@ -1,31 +1,24 @@
-import { execFile } from "node:child_process";
 import os from "node:os";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { normalizeNullableString } from "@openclaw/normalization-core/string-coerce";
+import { runExec } from "../process/exec.js";
 
 let cachedPromise: Promise<string> | null = null;
 
 async function tryScutil(key: "ComputerName" | "LocalHostName") {
   try {
-    const { stdout } = await execFileAsync("/usr/sbin/scutil", ["--get", key], {
-      timeout: 1000,
-      windowsHide: true,
+    const { stdout } = await runExec("/usr/sbin/scutil", ["--get", key], {
+      logOutput: false,
+      timeoutMs: 1000,
     });
-    const value = String(stdout ?? "").trim();
-    return value.length > 0 ? value : null;
+    return normalizeNullableString(stdout);
   } catch {
     return null;
   }
 }
 
 function fallbackHostName() {
-  return (
-    os
-      .hostname()
-      .replace(/\.local$/i, "")
-      .trim() || "openclaw"
-  );
+  const trimmed = normalizeNullableString(os.hostname()) ?? "";
+  return trimmed.replace(/\.local$/i, "") || "openclaw";
 }
 
 export async function getMachineDisplayName(): Promise<string> {
@@ -37,14 +30,11 @@ export async function getMachineDisplayName(): Promise<string> {
       return fallbackHostName();
     }
     if (process.platform === "darwin") {
-      const computerName = await tryScutil("ComputerName");
-      if (computerName) {
-        return computerName;
-      }
-      const localHostName = await tryScutil("LocalHostName");
-      if (localHostName) {
-        return localHostName;
-      }
+      return (
+        (await tryScutil("ComputerName")) ??
+        (await tryScutil("LocalHostName")) ??
+        fallbackHostName()
+      );
     }
     return fallbackHostName();
   })();

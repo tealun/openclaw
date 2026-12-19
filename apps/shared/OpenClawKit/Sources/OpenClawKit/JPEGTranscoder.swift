@@ -3,13 +3,13 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-public enum JPEGTranscodeError: LocalizedError, Sendable {
+enum JPEGTranscodeError: LocalizedError, Sendable {
     case decodeFailed
     case propertiesMissing
     case encodeFailed
     case sizeLimitExceeded(maxBytes: Int, actualBytes: Int)
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .decodeFailed:
             "Failed to decode image data"
@@ -23,18 +23,15 @@ public enum JPEGTranscodeError: LocalizedError, Sendable {
     }
 }
 
-public struct JPEGTranscoder: Sendable {
-    public static func clampQuality(_ quality: Double) -> Double {
+struct JPEGTranscoder: Sendable {
+    static func clampQuality(_ quality: Double) -> Double {
         min(1.0, max(0.05, quality))
     }
 
-    /// Re-encodes image data to JPEG, optionally downscaling so that the *oriented* pixel width is <= `maxWidthPx`.
-    ///
-    /// - Important: This normalizes EXIF orientation (the output pixels are rotated if needed; orientation tag is not
-    ///   relied on).
-    public static func transcodeToJPEG(
+    static func transcodeToJPEG(
         imageData: Data,
-        maxWidthPx: Int?,
+        maxWidthPx: Int? = nil,
+        maxLongEdgePx: Int? = nil,
         quality: Double,
         maxBytes: Int? = nil) throws -> (data: Data, widthPx: Int, heightPx: Int)
     {
@@ -62,58 +59,67 @@ public struct JPEGTranscoder: Sendable {
         let orientedHeight = rotates90 ? pixelWidth : pixelHeight
 
         let maxDim = max(orientedWidth, orientedHeight)
-        var targetMaxPixelSize: Int = {
+        let targetMaxPixelSize: Int = {
+            if let maxLongEdgePx, maxLongEdgePx > 0 {
+                guard maxDim > maxLongEdgePx else { return maxDim }
+                return maxLongEdgePx
+            }
             guard let maxWidthPx, maxWidthPx > 0 else { return maxDim }
-            guard orientedWidth > maxWidthPx else { return maxDim } // never upscale
+            guard orientedWidth > maxWidthPx else { return maxDim }
 
             let scale = Double(maxWidthPx) / Double(orientedWidth)
             return max(1, Int((Double(maxDim) * scale).rounded(.toNearestOrAwayFromZero)))
         }()
 
-        func encode(maxPixelSize: Int, quality: Double) throws -> (data: Data, widthPx: Int, heightPx: Int) {
-            let thumbOpts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceShouldCacheImmediately: true,
-            ]
+        return try self
+            .encodeToBudget(maxPixelSize: targetMaxPixelSize, quality: quality, maxBytes: maxBytes) { maxPixelSize in
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ]
 
-            guard let img = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
-                throw JPEGTranscodeError.decodeFailed
+                guard let img = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+                    throw JPEGTranscodeError.decodeFailed
+                }
+                return img
             }
+    }
 
-            let out = NSMutableData()
-            guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
-                throw JPEGTranscodeError.encodeFailed
-            }
-            let q = self.clampQuality(quality)
-            let encodeProps = [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary
-            CGImageDestinationAddImage(dest, img, encodeProps)
-            guard CGImageDestinationFinalize(dest) else {
-                throw JPEGTranscodeError.encodeFailed
-            }
-
-            return (out as Data, img.width, img.height)
+    static func encodeToBudget(
+        maxPixelSize: Int,
+        quality: Double,
+        maxBytes: Int?,
+        thumbnail: (Int) throws -> CGImage) throws -> (data: Data, widthPx: Int, heightPx: Int)
+    {
+        var targetMaxPixelSize = maxPixelSize
+        let byteLimit = if let maxBytes, maxBytes > 0 {
+            maxBytes
+        } else {
+            Int.max
         }
-
-        guard let maxBytes, maxBytes > 0 else {
-            return try encode(maxPixelSize: targetMaxPixelSize, quality: quality)
-        }
-
-        let minQuality = max(0.2, self.clampQuality(quality) * 0.35)
+        let quality = self.clampQuality(quality)
+        let minQuality = max(0.2, quality * 0.35)
         let minPixelSize = 256
-        var best = try encode(maxPixelSize: targetMaxPixelSize, quality: quality)
-        if best.data.count <= maxBytes {
-            return best
-        }
+        var actualBytes = 0
 
         for _ in 0..<6 {
-            var q = self.clampQuality(quality)
+            let image = try Self.flattenAlphaIfNeeded(thumbnail(targetMaxPixelSize))
+            var q = quality
             for _ in 0..<6 {
-                let candidate = try encode(maxPixelSize: targetMaxPixelSize, quality: q)
-                best = candidate
-                if candidate.data.count <= maxBytes {
-                    return candidate
+                let out = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)
+                else {
+                    throw JPEGTranscodeError.encodeFailed
+                }
+                let properties = [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary
+                CGImageDestinationAddImage(dest, image, properties)
+                guard CGImageDestinationFinalize(dest) else { throw JPEGTranscodeError.encodeFailed }
+
+                actualBytes = out.length
+                if actualBytes <= byteLimit {
+                    return (out as Data, image.width, image.height)
                 }
                 if q <= minQuality { break }
                 q = max(minQuality, q * 0.75)
@@ -126,10 +132,34 @@ public struct JPEGTranscoder: Sendable {
             targetMaxPixelSize = nextPixelSize
         }
 
-        if best.data.count > maxBytes {
-            throw JPEGTranscodeError.sizeLimitExceeded(maxBytes: maxBytes, actualBytes: best.data.count)
+        throw JPEGTranscodeError.sizeLimitExceeded(maxBytes: byteLimit, actualBytes: actualBytes)
+    }
+
+    private static func flattenAlphaIfNeeded(_ image: CGImage) -> CGImage {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return image
+        default:
+            break
         }
 
-        return best
+        guard
+            let context = CGContext(
+                data: nil,
+                width: image.width,
+                height: image.height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else {
+            return image
+        }
+
+        let rect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(rect)
+        context.draw(image, in: rect)
+        return context.makeImage() ?? image
     }
 }

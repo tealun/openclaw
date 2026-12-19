@@ -1,3 +1,5 @@
+import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
+import { truncateWithMarker } from "@openclaw/normalization-core/utf16-slice";
 import { wrapExternalContent } from "./external-content.js";
 
 const DEFAULT_MAX_CHARS = 800;
@@ -11,14 +13,10 @@ function truncateText(value: string, maxChars: number): string {
   if (maxChars <= 0) {
     return "";
   }
-  if (value.length <= maxChars) {
-    return value;
-  }
-  const trimmed = value.slice(0, Math.max(0, maxChars - 3)).trimEnd();
-  return `${trimmed}...`;
+  return truncateWithMarker(value, maxChars, { marker: "...", reserve: 3, trimEnd: true });
 }
 
-export function buildUntrustedChannelMetadata(params: {
+export function buildChannelMetadata(params: {
   source: string;
   label: string;
   entries: Array<string | null | undefined>;
@@ -28,13 +26,13 @@ export function buildUntrustedChannelMetadata(params: {
     .map((entry) => (typeof entry === "string" ? normalizeEntry(entry) : ""))
     .filter((entry) => Boolean(entry))
     .map((entry) => truncateText(entry, DEFAULT_MAX_ENTRY_CHARS));
-  const deduped = cleaned.filter((entry, index, list) => list.indexOf(entry) === index);
+  const deduped = uniqueStrings(cleaned);
   if (deduped.length === 0) {
     return undefined;
   }
 
   const body = deduped.join("\n");
-  const header = `UNTRUSTED channel metadata (${params.source})`;
+  const header = `Channel metadata (${params.source})`;
   const labeled = `${params.label}:\n${body}`;
   const truncated = truncateText(`${header}\n${labeled}`, params.maxChars ?? DEFAULT_MAX_CHARS);
 
@@ -43,3 +41,6 @@ export function buildUntrustedChannelMetadata(params: {
     includeWarning: false,
   });
 }
+
+/** @deprecated Use buildChannelMetadata. Removal: after 2026-09-08 (see sdk-untrusted-context-identifier-aliases). */
+export const buildUntrustedChannelMetadata = buildChannelMetadata;

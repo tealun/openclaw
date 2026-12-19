@@ -1,129 +1,295 @@
-import type { Api, Model } from "@mariozechner/pi-ai";
-import type { RuntimeEnv } from "../../runtime.js";
+import { buildModelCatalogRef } from "@openclaw/model-catalog-core/model-catalog-refs";
+import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import type { ModelsListParams } from "../../../packages/gateway-protocol/src/schema/model-catalog.js";
+import { sanitizeTerminalText } from "../../../packages/terminal-core/src/safe-text.js";
+import { colorize, theme } from "../../../packages/terminal-core/src/theme.js";
+import { ExpectedCliError } from "../../cli/expected-cli-error.js";
+import { runWithLocalStateOwner } from "../../cli/local-state-owner.js";
+import { requestExitAfterOneShotOutput } from "../../cli/one-shot-exit.js";
+import { captureRuntimeConfigAsyncReader } from "../../config/config.js";
+import { startProxy, stopProxy } from "../../infra/net/proxy/proxy-lifecycle.js";
+import { type RuntimeEnv, writeRuntimeJson, writeRuntimeStdout } from "../../runtime.js";
+import {
+  getModelCatalogWarnings,
+  readSelectedGatewayModelCatalog,
+  runModelCatalogReadCommand,
+} from "./catalog-warnings.js";
+import { formatTokenK, isRich, padTerminalCell, truncate } from "./list.format.js";
 import type { ModelRow } from "./list.types.js";
-import { ensureAuthProfileStore } from "../../agents/auth-profiles.js";
-import { parseModelRef } from "../../agents/model-selection.js";
-import { loadConfig } from "../../config/config.js";
-import { resolveConfiguredEntries } from "./list.configured.js";
-import { loadModelRegistry, toModelRow } from "./list.registry.js";
-import { printModelTable } from "./list.table.js";
-import { DEFAULT_PROVIDER, ensureFlagCompatibility, modelKey } from "./shared.js";
+import { loadModelsConfig } from "./load-config.js";
+import { ensureFlagCompatibility, resolveModelsTargetAgent } from "./shared.js";
 
-export async function modelsListCommand(
+const MODEL_CATALOG_REFRESH_TIMEOUT_MS = 210_000;
+
+const MODEL_PAD = 42;
+const INPUT_PAD = 10;
+const CTX_PAD = 11;
+const STATE_PAD = 5;
+
+async function runModelsListCommand(
   opts: {
     all?: boolean;
+    refresh?: boolean;
     local?: boolean;
     provider?: string;
+    agent?: string;
     json?: boolean;
     plain?: boolean;
   },
   runtime: RuntimeEnv,
+  signal?: AbortSignal,
 ) {
   ensureFlagCompatibility(opts);
-  const cfg = loadConfig();
-  const authStore = ensureAuthProfileStore();
-  const providerFilter = (() => {
-    const raw = opts.provider?.trim();
-    if (!raw) {
-      return undefined;
-    }
-    const parsed = parseModelRef(`${raw}/_`, DEFAULT_PROVIDER);
-    return parsed?.provider ?? raw.toLowerCase();
-  })();
-
-  let models: Model<Api>[] = [];
-  let availableKeys: Set<string> | undefined;
-  try {
-    const loaded = await loadModelRegistry(cfg);
-    models = loaded.models;
-    availableKeys = loaded.availableKeys;
-  } catch (err) {
-    runtime.error(`Model registry unavailable: ${String(err)}`);
+  signal?.throwIfAborted();
+  const rawProvider = opts.provider?.trim();
+  if (rawProvider && /\s/u.test(rawProvider)) {
+    const message = `Invalid provider filter "${sanitizeTerminalText(rawProvider)}". Use a provider id such as "moonshot", not a display label.`;
+    throw new ExpectedCliError({ message, humanOutput: message, machineOutput: message });
   }
-
-  const modelByKey = new Map(models.map((model) => [modelKey(model.provider, model.id), model]));
-
-  const { entries } = resolveConfiguredEntries(cfg);
-  const configuredByKey = new Map(entries.map((entry) => [entry.key, entry]));
-
-  const rows: ModelRow[] = [];
-
-  const isLocalBaseUrl = (baseUrl: string) => {
-    try {
-      const url = new URL(baseUrl);
-      const host = url.hostname.toLowerCase();
-      return (
-        host === "localhost" ||
-        host === "127.0.0.1" ||
-        host === "0.0.0.0" ||
-        host === "::1" ||
-        host.endsWith(".local")
-      );
-    } catch {
-      return false;
-    }
+  const provider = rawProvider ? normalizeProviderId(rawProvider) : undefined;
+  const cfg = await captureRuntimeConfigAsyncReader({ skipPluginValidation: true })();
+  const params: ModelsListParams = {
+    ...(opts.agent?.trim() ? { agentId: opts.agent.trim() } : {}),
+    view: opts.all || provider ? "all" : "default",
+    ...(provider ? { provider } : {}),
+    includeDetails: true,
+    ...(opts.refresh ? { refresh: true } : {}),
   };
-
-  if (opts.all) {
-    const sorted = [...models].toSorted((a, b) => {
-      const p = a.provider.localeCompare(b.provider);
-      if (p !== 0) {
-        return p;
+  let result = await readSelectedGatewayModelCatalog(
+    cfg,
+    params,
+    opts.refresh ? MODEL_CATALOG_REFRESH_TIMEOUT_MS : undefined,
+    signal,
+  );
+  let warnings = getModelCatalogWarnings(result);
+  if (!result) {
+    runtime.error(
+      opts.refresh
+        ? "Gateway is not running. Refreshing the local model catalog."
+        : "Gateway is not running. Showing the local cached model catalog. Use --refresh to discover provider models.",
+    );
+    const [
+      { resolvePublishedModelCatalogOwner },
+      { withPreparedModelCatalogOwner },
+      { getPreparedModelRuntimeAuthMaterializations },
+      { buildModelsListResult },
+      { UnknownModelCatalogProviderError },
+    ] = await Promise.all([
+      import("../../agents/prepared-model-catalog-owner.js"),
+      import("../../agents/prepared-model-catalog.js"),
+      import("../../agents/prepared-model-runtime-auth.js"),
+      import("../../gateway/server-methods/models-list-result.js"),
+      import("../../gateway/server-methods/models-list-capabilities.js"),
+    ]);
+    const readLocal = async (refreshOwner?: {
+      env: NodeJS.ProcessEnv;
+      signal: AbortSignal;
+      assertCurrent: () => void;
+    }) => {
+      signal?.throwIfAborted();
+      const localConfig = await loadModelsConfig({
+        commandName: "models list",
+        runtime,
+      });
+      const { agentId, agentDir } = resolveModelsTargetAgent(localConfig, opts.agent, {
+        kind: "read",
+      });
+      if (refreshOwner) {
+        const [
+          { prepareOpenClawAgentDatabaseExecution },
+          { resolveAuthProfileDatabasePath },
+          { prepareLocalCapabilityAccountSecrets },
+        ] = await Promise.all([
+          import("../../state/openclaw-agent-execution.js"),
+          import("../../agents/auth-profiles/sqlite.js"),
+          import("../../cli/capability-cli/local-account-secrets.js"),
+        ]);
+        await prepareOpenClawAgentDatabaseExecution(
+          { agentId, path: resolveAuthProfileDatabasePath(agentDir), env: refreshOwner.env },
+          refreshOwner.assertCurrent,
+          refreshOwner.signal,
+        );
+        await prepareLocalCapabilityAccountSecrets({ cfg: localConfig, agentId });
+        refreshOwner.assertCurrent();
       }
-      return a.id.localeCompare(b.id);
+      const proxy = opts.refresh ? await startProxy(localConfig.proxy) : null;
+      try {
+        return await withPreparedModelCatalogOwner(
+          {
+            agentId,
+            agentDir,
+            config: localConfig,
+            readOnly: opts.refresh !== true,
+            ...(opts.refresh && provider ? { providerDiscoveryProviderIds: [provider] } : {}),
+            ...(opts.refresh ? { refreshFullCatalog: true, persistOfflineRefresh: true } : {}),
+          },
+          async (snapshot) => {
+            const owner = resolvePublishedModelCatalogOwner(snapshot);
+            const localResult = await buildModelsListResult({
+              source: {
+                kind: "published",
+                owner: {
+                  ...owner,
+                  authMaterializations: getPreparedModelRuntimeAuthMaterializations(snapshot),
+                },
+              },
+              agentId,
+              params,
+            });
+            warnings = getModelCatalogWarnings(localResult, owner.config);
+            return localResult;
+          },
+        );
+      } finally {
+        await stopProxy(proxy);
+      }
+    };
+    try {
+      result = opts.refresh
+        ? await runWithLocalStateOwner({
+            method: "models.list",
+            params,
+            target: "local model catalog",
+            onForeignOwner: "refuse",
+            runLocal: async (owner) => {
+              const refreshed = await readLocal(owner);
+              owner.assertCurrent();
+              return refreshed;
+            },
+          })
+        : await readLocal();
+    } catch (error) {
+      if (error instanceof UnknownModelCatalogProviderError) {
+        const message = error.message;
+        throw new ExpectedCliError({
+          message,
+          humanOutput: message,
+          machineOutput: message,
+          cause: error,
+        });
+      }
+      throw error;
+    }
+  }
+  signal?.throwIfAborted();
+  for (const warning of warnings) {
+    runtime.error(`${warning.message} ${warning.fixHint}`);
+  }
+  if (result.refreshFailed) {
+    runtime.error(
+      "Model discovery could not refresh all providers. Showing the available published model list.",
+    );
+  }
+  const rows = result.models
+    .filter((model) => !opts.local || model.local === true)
+    .map((model): ModelRow => ({
+      key: buildModelCatalogRef(model.provider, model.id),
+      name: model.name,
+      input: model.input?.join("+") || "-",
+      contextWindow: model.contextWindow ?? null,
+      contextTokens: model.contextTokens,
+      local: model.local ?? null,
+      available: model.available ?? null,
+      tags: [...new Set([...(model.tags ?? []), ...(model.alias ? [`alias:${model.alias}`] : [])])],
+    }));
+  if (rows.length === 0 && !opts.json && !opts.plain) {
+    runtime.log("No models found.");
+  } else if (opts.json) {
+    const providerOutcomes = result.providerOutcomes?.map(
+      ({ provider: outcomeProvider, profileId, status, unlistedConfiguredModelIds }) => ({
+        provider: outcomeProvider,
+        profileId: profileId || undefined,
+        status,
+        unlistedConfiguredModelIds:
+          status === "ready" && unlistedConfiguredModelIds?.length
+            ? unlistedConfiguredModelIds
+            : undefined,
+      }),
+    );
+    writeRuntimeJson(runtime, {
+      count: rows.length,
+      models: rows,
+      ...(providerOutcomes?.length ? { providerOutcomes } : {}),
     });
-
-    for (const model of sorted) {
-      if (providerFilter && model.provider.toLowerCase() !== providerFilter) {
-        continue;
-      }
-      if (opts.local && !isLocalBaseUrl(model.baseUrl)) {
-        continue;
-      }
-      const key = modelKey(model.provider, model.id);
-      const configured = configuredByKey.get(key);
-      rows.push(
-        toModelRow({
-          model,
-          key,
-          tags: configured ? Array.from(configured.tags) : [],
-          aliases: configured?.aliases ?? [],
-          availableKeys,
-          cfg,
-          authStore,
-        }),
-      );
+  } else if (opts.plain) {
+    for (const row of rows) {
+      writeRuntimeStdout(runtime, sanitizeTerminalText(row.key));
     }
   } else {
-    for (const entry of entries) {
-      if (providerFilter && entry.ref.provider.toLowerCase() !== providerFilter) {
-        continue;
-      }
-      const model = modelByKey.get(entry.key);
-      if (opts.local && model && !isLocalBaseUrl(model.baseUrl)) {
-        continue;
-      }
-      if (opts.local && !model) {
-        continue;
-      }
-      rows.push(
-        toModelRow({
-          model,
-          key: entry.key,
-          tags: Array.from(entry.tags),
-          aliases: entry.aliases,
-          availableKeys,
-          cfg,
-          authStore,
-        }),
+    const rich = isRich(opts);
+    const formatRowTag = rich
+      ? (rawTag: string) => {
+          const tag = sanitizeTerminalText(rawTag);
+          switch (tag) {
+            case "default":
+              return theme.success(tag);
+            case "image":
+              return theme.accentBright(tag);
+            case "configured":
+              return theme.accent(tag);
+            case "missing":
+              return theme.error(tag);
+          }
+          if (tag.startsWith("fallback#") || tag.startsWith("img-fallback#")) {
+            return theme.warn(tag);
+          }
+          if (tag.startsWith("alias:")) {
+            return theme.accentDim(tag);
+          }
+          return theme.muted(tag);
+        }
+      : sanitizeTerminalText;
+    const formatState = (value: boolean | null, unavailableColor = theme.muted) =>
+      colorize(
+        rich,
+        value === null ? theme.muted : value ? theme.success : unavailableColor,
+        padTerminalCell(value === null ? "-" : value ? "yes" : "no", STATE_PAD),
       );
+    const header = [
+      padTerminalCell("Model", MODEL_PAD),
+      padTerminalCell("Input", INPUT_PAD),
+      padTerminalCell("Ctx", CTX_PAD),
+      padTerminalCell("Local", STATE_PAD),
+      padTerminalCell("Auth", STATE_PAD),
+      "Tags",
+    ].join(" ");
+    runtime.log(rich ? theme.heading(header) : header);
+
+    for (const row of rows) {
+      const keyLabel = padTerminalCell(truncate(row.key, MODEL_PAD), MODEL_PAD);
+      const coloredInput = colorize(
+        rich,
+        row.input.includes("image") ? theme.accentBright : theme.info,
+        padTerminalCell(sanitizeTerminalText(row.input) || "-", INPUT_PAD),
+      );
+
+      const contextLabel =
+        typeof row.contextTokens === "number" &&
+        Number.isFinite(row.contextTokens) &&
+        row.contextTokens > 0 &&
+        row.contextTokens !== row.contextWindow
+          ? `${formatTokenK(row.contextTokens)}/${formatTokenK(row.contextWindow)}`
+          : formatTokenK(row.contextWindow);
+      const line = [
+        rich ? theme.accent(keyLabel) : keyLabel,
+        coloredInput,
+        padTerminalCell(contextLabel, CTX_PAD),
+        formatState(row.local),
+        formatState(row.available, theme.error),
+        row.tags.map(formatRowTag).join(","),
+      ].join(" ");
+      runtime.log(line);
     }
   }
+  requestExitAfterOneShotOutput(runtime);
+}
 
-  if (rows.length === 0) {
-    runtime.log("No models found.");
-    return;
-  }
-
-  printModelTable(rows, runtime, opts);
+export async function modelsListCommand(
+  opts: Parameters<typeof runModelsListCommand>[0],
+  runtime: RuntimeEnv,
+) {
+  await runModelCatalogReadCommand(
+    (signal) => runModelsListCommand(opts, runtime, signal),
+    !opts.refresh,
+  );
 }

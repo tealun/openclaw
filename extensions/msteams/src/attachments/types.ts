@@ -1,4 +1,5 @@
 export type MSTeamsAttachmentLike = {
+  id?: string | null;
   contentType?: string | null;
   contentUrl?: string | null;
   name?: string | null;
@@ -8,12 +9,15 @@ export type MSTeamsAttachmentLike = {
 
 export type MSTeamsAccessTokenProvider = {
   getAccessToken: (scope: string) => Promise<string>;
+  graphOrigin?: string;
+  mediaAuthHosts?: readonly string[];
 };
 
 export type MSTeamsInboundMedia = {
-  path: string;
+  path?: string;
   contentType?: string;
-  placeholder: string;
+  kind: Extract<import("openclaw/plugin-sdk/media-runtime").MediaKind, "image" | "document">;
+  sourceId?: string;
 };
 
 export type MSTeamsHtmlAttachmentSummary = {
@@ -22,7 +26,6 @@ export type MSTeamsHtmlAttachmentSummary = {
   dataImages: number;
   cidImages: number;
   srcHosts: string[];
-  attachmentTags: number;
   attachmentIds: string[];
 };
 
@@ -32,6 +35,5 @@ export type MSTeamsGraphMediaResult = {
   attachmentCount?: number;
   hostedStatus?: number;
   attachmentStatus?: number;
-  messageUrl?: string;
   tokenError?: boolean;
 };

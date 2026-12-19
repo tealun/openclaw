@@ -1,46 +1,32 @@
-import { createSubsystemLogger } from "../logging/subsystem.js";
 import { parseBooleanValue } from "../utils/boolean.js";
+import { normalizeFsSafeNativeEnv } from "./fs-safe-env.js";
+export { isFastTestRuntimeEnv, isVitestRuntimeEnv } from "./test-runtime-env.js";
 
-const log = createSubsystemLogger("env");
-const loggedEnv = new Set<string>();
+const ENV_NORMALIZATION_KEY_GROUPS = [["ZAI_API_KEY", "Z_AI_API_KEY"]] as const;
 
-type AcceptedEnvOption = {
-  key: string;
-  description: string;
-  value?: string;
-  redact?: boolean;
-};
-
-function formatEnvValue(value: string, redact?: boolean): string {
-  if (redact) {
-    return "<redacted>";
+export function normalizeZaiEnv(env: NodeJS.ProcessEnv = process.env): void {
+  if (!env.ZAI_API_KEY?.trim() && env.Z_AI_API_KEY?.trim()) {
+    env.ZAI_API_KEY = env.Z_AI_API_KEY;
   }
-  const singleLine = value.replace(/\s+/g, " ").trim();
-  if (singleLine.length <= 160) {
-    return singleLine;
-  }
-  return `${singleLine.slice(0, 160)}…`;
 }
 
-export function logAcceptedEnvOption(option: AcceptedEnvOption): void {
-  if (process.env.VITEST || process.env.NODE_ENV === "test") {
-    return;
+export function expandEnvNormalizationKeys(keys: Iterable<string>): Set<string> {
+  const expanded = new Set<string>();
+  for (const key of keys) {
+    for (const normalizedKey of resolveEnvNormalizationKeys(key)) {
+      expanded.add(normalizedKey);
+    }
   }
-  if (loggedEnv.has(option.key)) {
-    return;
-  }
-  const rawValue = option.value ?? process.env[option.key];
-  if (!rawValue || !rawValue.trim()) {
-    return;
-  }
-  loggedEnv.add(option.key);
-  log.info(`env: ${option.key}=${formatEnvValue(rawValue, option.redact)} (${option.description})`);
+  return expanded;
 }
 
-export function normalizeZaiEnv(): void {
-  if (!process.env.ZAI_API_KEY?.trim() && process.env.Z_AI_API_KEY?.trim()) {
-    process.env.ZAI_API_KEY = process.env.Z_AI_API_KEY;
-  }
+export function resolveEnvNormalizationKeys(key: string): readonly string[] {
+  const normalizedKey = process.platform === "win32" ? key.toUpperCase() : key;
+  return (
+    ENV_NORMALIZATION_KEY_GROUPS.find((group) =>
+      group.some((candidate) => candidate === normalizedKey),
+    ) ?? [normalizedKey]
+  );
 }
 
 export function isTruthyEnvValue(value?: string): boolean {
@@ -48,5 +34,6 @@ export function isTruthyEnvValue(value?: string): boolean {
 }
 
 export function normalizeEnv(): void {
-  normalizeZaiEnv();
+  normalizeZaiEnv(process.env);
+  normalizeFsSafeNativeEnv(process.env);
 }

@@ -1,32 +1,34 @@
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { TypingMode } from "../../config/types.js";
+import type { SourceReplyDeliveryMode } from "../get-reply-options.types.js";
+import type { TypingPolicy } from "../types.js";
 import type { TypingController } from "./typing.js";
-import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../tokens.js";
-
-export type TypingModeContext = {
-  configured?: TypingMode;
-  isGroupChat: boolean;
-  wasMentioned: boolean;
-  isHeartbeat: boolean;
-};
-
-export const DEFAULT_GROUP_TYPING_MODE: TypingMode = "message";
 
 export function resolveTypingMode({
   configured,
   isGroupChat,
   wasMentioned,
-  isHeartbeat,
-}: TypingModeContext): TypingMode {
-  if (isHeartbeat) {
+  typingPolicy,
+  suppressTyping,
+  sourceReplyDeliveryMode,
+}: {
+  configured?: TypingMode;
+  isGroupChat: boolean;
+  wasMentioned: boolean;
+  typingPolicy?: TypingPolicy;
+  suppressTyping?: boolean;
+  sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
+}): TypingMode {
+  if (typingPolicy === "system_event" || typingPolicy === "internal_webchat" || suppressTyping) {
     return "never";
   }
   if (configured) {
     return configured;
   }
-  if (!isGroupChat || wasMentioned) {
+  if (sourceReplyDeliveryMode === "message_tool_only" || !isGroupChat || wasMentioned) {
     return "instant";
   }
-  return DEFAULT_GROUP_TYPING_MODE;
+  return "message";
 }
 
 export type TypingSignaler = {
@@ -40,90 +42,28 @@ export type TypingSignaler = {
   signalTextDelta: (text?: string) => Promise<void>;
   signalReasoningDelta: () => Promise<void>;
   signalToolStart: () => Promise<void>;
+  signalExecutionActivity?: () => Promise<void>;
 };
 
 export function createTypingSignaler(params: {
   typing: TypingController;
   mode: TypingMode;
-  isHeartbeat: boolean;
 }): TypingSignaler {
-  const { typing, mode, isHeartbeat } = params;
+  const { typing, mode } = params;
   const shouldStartImmediately = mode === "instant";
   const shouldStartOnMessageStart = mode === "message";
   const shouldStartOnText = mode === "message" || mode === "instant";
   const shouldStartOnReasoning = mode === "thinking";
-  const disabled = isHeartbeat || mode === "never";
+  const disabled = mode === "never";
   let hasRenderableText = false;
 
-  const isRenderableText = (text?: string): boolean => {
-    const trimmed = text?.trim();
-    if (!trimmed) {
-      return false;
-    }
-    return !isSilentReplyText(trimmed, SILENT_REPLY_TOKEN);
-  };
-
-  const signalRunStart = async () => {
-    if (disabled || !shouldStartImmediately) {
-      return;
-    }
-    await typing.startTypingLoop();
-  };
-
-  const signalMessageStart = async () => {
-    if (disabled || !shouldStartOnMessageStart) {
-      return;
-    }
-    if (!hasRenderableText) {
-      return;
-    }
-    await typing.startTypingLoop();
-  };
-
-  const signalTextDelta = async (text?: string) => {
-    if (disabled) {
-      return;
-    }
-    const renderable = isRenderableText(text);
-    if (renderable) {
-      hasRenderableText = true;
-    } else if (text?.trim()) {
-      return;
-    }
-    if (shouldStartOnText) {
-      await typing.startTypingOnText(text);
-      return;
-    }
-    if (shouldStartOnReasoning) {
-      if (!typing.isActive()) {
-        await typing.startTypingLoop();
-      }
-      typing.refreshTypingTtl();
-    }
-  };
-
-  const signalReasoningDelta = async () => {
-    if (disabled || !shouldStartOnReasoning) {
-      return;
-    }
-    if (!hasRenderableText) {
-      return;
-    }
-    await typing.startTypingLoop();
-    typing.refreshTypingTtl();
-  };
-
-  const signalToolStart = async () => {
-    if (disabled) {
-      return;
-    }
-    // Start typing as soon as tools begin executing, even before the first text delta.
+  const refreshTyping = async (allowStart: boolean) => {
     if (!typing.isActive()) {
+      if (!allowStart) {
+        return;
+      }
       await typing.startTypingLoop();
-      typing.refreshTypingTtl();
-      return;
     }
-    // Keep typing indicator alive during tool execution.
     typing.refreshTypingTtl();
   };
 
@@ -133,10 +73,44 @@ export function createTypingSignaler(params: {
     shouldStartOnMessageStart,
     shouldStartOnText,
     shouldStartOnReasoning,
-    signalRunStart,
-    signalMessageStart,
-    signalTextDelta,
-    signalReasoningDelta,
-    signalToolStart,
+    async signalRunStart() {
+      if (!disabled && shouldStartImmediately) {
+        await typing.startTypingLoop();
+      }
+    },
+    async signalMessageStart() {
+      if (!disabled && shouldStartOnMessageStart && hasRenderableText) {
+        await typing.startTypingLoop();
+      }
+    },
+    async signalTextDelta(text?: string) {
+      const trimmed = disabled ? undefined : normalizeOptionalString(text);
+      if (!trimmed) {
+        return;
+      }
+      hasRenderableText = true;
+      if (shouldStartOnText) {
+        await typing.startTypingOnText(text);
+      } else if (shouldStartOnReasoning) {
+        await refreshTyping(true);
+      }
+    },
+    async signalReasoningDelta() {
+      if (disabled || !shouldStartOnReasoning) {
+        return;
+      }
+      await typing.startTypingLoop();
+      typing.refreshTypingTtl();
+    },
+    async signalToolStart() {
+      if (!disabled) {
+        await refreshTyping(!shouldStartOnMessageStart || hasRenderableText);
+      }
+    },
+    async signalExecutionActivity() {
+      if (!disabled) {
+        await refreshTyping(true);
+      }
+    },
   };
 }

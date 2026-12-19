@@ -1,292 +1,712 @@
-import chokidar from "chokidar";
-import type { OpenClawConfig, ConfigFileSnapshot, GatewayReloadMode } from "../config/config.js";
-import { type ChannelId, listChannelPlugins } from "../channels/plugins/index.js";
-import { getActivePluginRegistry } from "../plugins/runtime.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import { runOutsideSetupCredentialAccess } from "../agents/auth-profiles/setup-access.js";
+import type { ConfigRuntimeEnvPublication } from "../config/config-env-vars.js";
+import {
+  configSnapshotAuditRecordMatchesPath,
+  fingerprintConfigSnapshotAuthoredConfig,
+  readLatestConfigSnapshotAuditRecordAsync,
+  upsertConfigSnapshotAuditRecordAsync,
+} from "../config/config-journal-snapshot.js";
+import { capConfigAuditIssues, capConfigAuditPaths } from "../config/io.audit.js";
+import { hashConfigRaw } from "../config/io.read-helpers.js";
+import { formatConfigIssueLines } from "../config/issue-format.js";
+import { resolveConfigWriteFollowUp } from "../config/runtime-snapshot.js";
+import type { RuntimeConfigSnapshotRefreshOptions } from "../config/runtime-snapshot.js";
+import { getRuntimeConfigWriteApplication } from "../config/runtime-write-application.js";
+import { createConfigSource, configSourceSnapshotsMatch } from "../config/source.js";
+import type { ConfigFileSnapshot, OpenClawConfig } from "../config/types.openclaw.js";
+import type { GatewayScheduledJob } from "../infra/gateway-scheduler.js";
+import { loadInstalledPluginIndexInstallRecords } from "../plugins/installed-plugin-index-records.js";
+import { artifactKey } from "../plugins/installs.js";
+import {
+  getPluginRuntimeGeneration,
+  PluginRuntimeApplicationError,
+  type PluginLifecycleRuntimeApply,
+  type PluginRuntimeApplication,
+} from "../plugins/lifecycle.js";
+import { createPluginCache, withPluginCache } from "../plugins/plugin-cache.js";
+import {
+  runAfterPluginLifecycleCommit,
+  runOutsidePluginLifecycleLease,
+  withPluginLifecycleLeaseAsync,
+} from "../plugins/plugin-lifecycle-lease.js";
+import { OpenClawStateLeaseAcquisitionError } from "../state/openclaw-state-lease-error.js";
+import { createConfigAppliedRevisionTracker } from "./config-applied-revision.js";
+import { diffConfigPaths } from "./config-diff.js";
+import {
+  candidateApplications,
+  createObservedCandidate,
+  formatConfigReloadFailure,
+  isConfigReloadSuperseded,
+  isDeferredPluginApplication,
+  promoteAcceptedConfigSnapshot,
+  reportConfigReloadFailure,
+  runWithCandidateWaitingRoots,
+  settleCandidateApplications,
+  transferCandidateApplications,
+} from "./config-reload-candidates.js";
+import { reconcileInitialConfigSource } from "./config-reload-initial-source.js";
+import { isNoopGatewayReloadPlan, type GatewayReloadPlan } from "./config-reload-plan.js";
+import { resolveGatewayReloadSettings } from "./config-reload-settings.js";
+import { refreshConfigReloadSkills } from "./config-reload-skills.js";
+import { appendExternalConfigReloadAudit } from "./config-reload-source-audit.js";
+import type {
+  GatewayConfigReloader,
+  GatewayHotReloadApplication,
+} from "./config-reload-status.types.js";
+import {
+  prepareConfigReloadTarget,
+  resolveConfigReloadDelta,
+  settleIndependentConfigApplications,
+} from "./config-reload-target.js";
+import type {
+  GatewayConfigReloadTransactionOwnership,
+  GatewayConfigReloaderOptions,
+  GatewayConfigReloadCandidate,
+  PluginInstallRecords,
+} from "./config-reload.types.js";
+import {
+  assertConfigReloadWriteSnapshot,
+  assertReloadPublicationCurrent,
+  GatewayConfigReloadSupersededError,
+} from "./server-reload-contracts.js";
 
-export type GatewayReloadSettings = {
-  mode: GatewayReloadMode;
-  debounceMs: number;
-};
+export type { GatewayReloadPlan } from "./config-reload-plan.js";
+export type { GatewayConfigReloadTransactionOwnership } from "./config-reload.types.js";
 
-export type ChannelKind = ChannelId;
-
-export type GatewayReloadPlan = {
-  changedPaths: string[];
-  restartGateway: boolean;
-  restartReasons: string[];
-  hotReasons: string[];
-  reloadHooks: boolean;
-  restartGmailWatcher: boolean;
-  restartBrowserControl: boolean;
-  restartCron: boolean;
-  restartHeartbeat: boolean;
-  restartChannels: Set<ChannelKind>;
-  noopPaths: string[];
-};
-
-type ReloadRule = {
-  prefix: string;
-  kind: "restart" | "hot" | "none";
-  actions?: ReloadAction[];
-};
-
-type ReloadAction =
-  | "reload-hooks"
-  | "restart-gmail-watcher"
-  | "restart-browser-control"
-  | "restart-cron"
-  | "restart-heartbeat"
-  | `restart-channel:${ChannelId}`;
-
-const DEFAULT_RELOAD_SETTINGS: GatewayReloadSettings = {
-  mode: "hybrid",
-  debounceMs: 300,
-};
-
-const BASE_RELOAD_RULES: ReloadRule[] = [
-  { prefix: "gateway.remote", kind: "none" },
-  { prefix: "gateway.reload", kind: "none" },
-  { prefix: "hooks.gmail", kind: "hot", actions: ["restart-gmail-watcher"] },
-  { prefix: "hooks", kind: "hot", actions: ["reload-hooks"] },
-  {
-    prefix: "agents.defaults.heartbeat",
-    kind: "hot",
-    actions: ["restart-heartbeat"],
-  },
-  { prefix: "agent.heartbeat", kind: "hot", actions: ["restart-heartbeat"] },
-  { prefix: "cron", kind: "hot", actions: ["restart-cron"] },
-  {
-    prefix: "browser",
-    kind: "hot",
-    actions: ["restart-browser-control"],
-  },
-];
-
-const BASE_RELOAD_RULES_TAIL: ReloadRule[] = [
-  { prefix: "identity", kind: "none" },
-  { prefix: "wizard", kind: "none" },
-  { prefix: "logging", kind: "none" },
-  { prefix: "models", kind: "none" },
-  { prefix: "agents", kind: "none" },
-  { prefix: "tools", kind: "none" },
-  { prefix: "bindings", kind: "none" },
-  { prefix: "audio", kind: "none" },
-  { prefix: "agent", kind: "none" },
-  { prefix: "routing", kind: "none" },
-  { prefix: "messages", kind: "none" },
-  { prefix: "session", kind: "none" },
-  { prefix: "talk", kind: "none" },
-  { prefix: "skills", kind: "none" },
-  { prefix: "plugins", kind: "restart" },
-  { prefix: "ui", kind: "none" },
-  { prefix: "gateway", kind: "restart" },
-  { prefix: "discovery", kind: "restart" },
-  { prefix: "canvasHost", kind: "restart" },
-];
-
-let cachedReloadRules: ReloadRule[] | null = null;
-let cachedRegistry: ReturnType<typeof getActivePluginRegistry> | null = null;
-
-function listReloadRules(): ReloadRule[] {
-  const registry = getActivePluginRegistry();
-  if (registry !== cachedRegistry) {
-    cachedReloadRules = null;
-    cachedRegistry = registry;
+function otherPluginArtifactsChanged(
+  previous: PluginInstallRecords,
+  next: PluginInstallRecords,
+  selected: readonly string[],
+) {
+  for (const id of new Set([...Object.keys(previous), ...Object.keys(next)])) {
+    if (!selected.includes(id) && artifactKey(previous[id]) !== artifactKey(next[id])) {
+      return true;
+    }
   }
-  if (cachedReloadRules) {
-    return cachedReloadRules;
-  }
-  // Channel docking: plugins contribute hot reload/no-op prefixes here.
-  const channelReloadRules: ReloadRule[] = listChannelPlugins().flatMap((plugin) => [
-    ...(plugin.reload?.configPrefixes ?? []).map(
-      (prefix): ReloadRule => ({
-        prefix,
-        kind: "hot",
-        actions: [`restart-channel:${plugin.id}` as ReloadAction],
-      }),
-    ),
-    ...(plugin.reload?.noopPrefixes ?? []).map(
-      (prefix): ReloadRule => ({
-        prefix,
-        kind: "none",
-      }),
-    ),
-  ]);
-  const rules = [...BASE_RELOAD_RULES, ...channelReloadRules, ...BASE_RELOAD_RULES_TAIL];
-  cachedReloadRules = rules;
-  return rules;
+  return false;
 }
 
-function matchRule(path: string): ReloadRule | null {
-  for (const rule of listReloadRules()) {
-    if (path === rule.prefix || path.startsWith(`${rule.prefix}.`)) {
-      return rule;
-    }
-  }
-  return null;
-}
+const MISSING_CONFIG_RETRY_DELAY_MS = 150;
+const MISSING_CONFIG_MAX_RETRIES = 2;
+const LEASE_RETRY_INITIAL_DELAY_MS = 250;
+const LEASE_RETRY_MAX_DELAY_MS = 5_000;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(
-    value &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    Object.prototype.toString.call(value) === "[object Object]",
-  );
-}
-
-export function diffConfigPaths(prev: unknown, next: unknown, prefix = ""): string[] {
-  if (prev === next) {
-    return [];
-  }
-  if (isPlainObject(prev) && isPlainObject(next)) {
-    const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
-    const paths: string[] = [];
-    for (const key of keys) {
-      const prevValue = prev[key];
-      const nextValue = next[key];
-      if (prevValue === undefined && nextValue === undefined) {
-        continue;
-      }
-      const childPrefix = prefix ? `${prefix}.${key}` : key;
-      const childPaths = diffConfigPaths(prevValue, nextValue, childPrefix);
-      if (childPaths.length > 0) {
-        paths.push(...childPaths);
-      }
-    }
-    return paths;
-  }
-  if (Array.isArray(prev) && Array.isArray(next)) {
-    if (prev.length === next.length && prev.every((val, idx) => val === next[idx])) {
-      return [];
-    }
-  }
-  return [prefix || "<root>"];
-}
-
-export function resolveGatewayReloadSettings(cfg: OpenClawConfig): GatewayReloadSettings {
-  const rawMode = cfg.gateway?.reload?.mode;
-  const mode =
-    rawMode === "off" || rawMode === "restart" || rawMode === "hot" || rawMode === "hybrid"
-      ? rawMode
-      : DEFAULT_RELOAD_SETTINGS.mode;
-  const debounceRaw = cfg.gateway?.reload?.debounceMs;
-  const debounceMs =
-    typeof debounceRaw === "number" && Number.isFinite(debounceRaw)
-      ? Math.max(0, Math.floor(debounceRaw))
-      : DEFAULT_RELOAD_SETTINGS.debounceMs;
-  return { mode, debounceMs };
-}
-
-export function buildGatewayReloadPlan(changedPaths: string[]): GatewayReloadPlan {
-  const plan: GatewayReloadPlan = {
-    changedPaths,
-    restartGateway: false,
-    restartReasons: [],
-    hotReasons: [],
-    reloadHooks: false,
-    restartGmailWatcher: false,
-    restartBrowserControl: false,
-    restartCron: false,
-    restartHeartbeat: false,
-    restartChannels: new Set(),
-    noopPaths: [],
-  };
-
-  const applyAction = (action: ReloadAction) => {
-    if (action.startsWith("restart-channel:")) {
-      const channel = action.slice("restart-channel:".length) as ChannelId;
-      plan.restartChannels.add(channel);
-      return;
-    }
-    switch (action) {
-      case "reload-hooks":
-        plan.reloadHooks = true;
-        break;
-      case "restart-gmail-watcher":
-        plan.restartGmailWatcher = true;
-        break;
-      case "restart-browser-control":
-        plan.restartBrowserControl = true;
-        break;
-      case "restart-cron":
-        plan.restartCron = true;
-        break;
-      case "restart-heartbeat":
-        plan.restartHeartbeat = true;
-        break;
-      default:
-        break;
-    }
-  };
-
-  for (const path of changedPaths) {
-    const rule = matchRule(path);
-    if (!rule) {
-      plan.restartGateway = true;
-      plan.restartReasons.push(path);
-      continue;
-    }
-    if (rule.kind === "restart") {
-      plan.restartGateway = true;
-      plan.restartReasons.push(path);
-      continue;
-    }
-    if (rule.kind === "none") {
-      plan.noopPaths.push(path);
-      continue;
-    }
-    plan.hotReasons.push(path);
-    for (const action of rule.actions ?? []) {
-      applyAction(action);
-    }
-  }
-
-  if (plan.restartGmailWatcher) {
-    plan.reloadHooks = true;
-  }
-
-  return plan;
-}
-
-export type GatewayConfigReloader = {
-  stop: () => Promise<void>;
-};
-
-export function startGatewayConfigReloader(opts: {
-  initialConfig: OpenClawConfig;
-  readSnapshot: () => Promise<ConfigFileSnapshot>;
-  onHotReload: (plan: GatewayReloadPlan, nextConfig: OpenClawConfig) => Promise<void>;
-  onRestart: (plan: GatewayReloadPlan, nextConfig: OpenClawConfig) => void;
-  log: {
-    info: (msg: string) => void;
-    warn: (msg: string) => void;
-    error: (msg: string) => void;
-  };
-  watchPath: string;
-}): GatewayConfigReloader {
+export function startGatewayConfigReloader(
+  opts: GatewayConfigReloaderOptions,
+): GatewayConfigReloader {
+  const runInReloadContext = AsyncLocalStorage.snapshot();
+  const initialSourceConfig = opts.initialCompareConfig ?? opts.initialConfig;
   let currentConfig = opts.initialConfig;
-  let settings = resolveGatewayReloadSettings(currentConfig);
-  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let currentCompareConfig = initialSourceConfig;
+  let currentSourceConfig = initialSourceConfig;
+  let currentRawHash = opts.initialSnapshotRawHash;
+  let lastObservedRawHash = opts.initialSnapshotRawHash;
+  let currentFingerprintedAuthoredConfig: unknown;
+  let currentRuntimeEnvSourceConfig = initialSourceConfig;
+  let currentReapplyRuntimeOverlays = (config: OpenClawConfig) => config;
+  let currentRuntimeRefresh: RuntimeConfigSnapshotRefreshOptions | undefined;
+  const resolveSettings = (config: OpenClawConfig) =>
+    resolveGatewayReloadSettings(config, opts.testDebounceMs);
+  let settings = resolveSettings(currentConfig);
+  let reloadJob: GatewayScheduledJob | null = null;
+  let leaseRetryDelayMs = 0;
   let pending = false;
   let running = false;
   let stopped = false;
-  let restartQueued = false;
+  let initialized = false;
+  let readyCompleted = false;
+  let initialReconcile: Promise<void> | undefined;
+  let wakeStartup: (() => void) | undefined;
+  const wakeStartupDrain = () => {
+    wakeStartup?.();
+    wakeStartup = undefined;
+  };
+  const lifecycle = new AbortController();
+  const withRestartPreparation = <T>(
+    ownership: GatewayConfigReloadTransactionOwnership,
+    checkpointOwned: (assertOwned: () => void) => Promise<void>,
+    run: (ownership: GatewayConfigReloadTransactionOwnership) => Promise<T>,
+  ): Promise<T> =>
+    runOutsidePluginLifecycleLease(() =>
+      withPluginLifecycleLeaseAsync(
+        { signal: lifecycle.signal, processBound: true },
+        async (lease) => {
+          const current = {
+            ...ownership,
+            assertInvokerOwned: () => lease.assertCurrent(),
+            checkpoint: async () => {
+              await lease.assertOwned();
+              await checkpointOwned(() => lease.assertCurrent());
+            },
+          };
+          await current.checkpoint();
+          return run(current);
+        },
+      ),
+    );
+  let watcherReload: Promise<void> | undefined;
+  const activeReloads = new Set<Promise<unknown>>();
+  let pluginOperationTail: Promise<unknown> = Promise.resolve();
+  let missingConfigRetries = 0;
+  let pendingInProcessConfig: GatewayConfigReloadCandidate | null = null;
+  let activeConfigCandidate: GatewayConfigReloadCandidate | null = null;
+  let retryCandidate: GatewayConfigReloadCandidate | null = null;
+  let acceptedSourceSnapshot: ConfigFileSnapshot | undefined;
+  let lastSourceOnly:
+    | {
+        hash: string | null;
+        config: OpenClawConfig;
+        sourceConfig: OpenClawConfig;
+        reapplyRuntimeOverlays: GatewayConfigReloadTransactionOwnership["reapplyRuntimeOverlays"];
+        runtimeRefresh?: RuntimeConfigSnapshotRefreshOptions;
+      }
+    | undefined;
 
-  const schedule = () => {
+  const assertSourceLive = () => {
     if (stopped) {
+      throw new GatewayConfigReloadSupersededError();
+    }
+  };
+  const appendExternalAudit = appendExternalConfigReloadAudit.bind(undefined, opts.watchPath);
+  const describeAuditChange = (paths: string[]) =>
+    paths.length ? { changedPaths: capConfigAuditPaths(paths) } : { opaqueChange: true as const };
+
+  let currentSnapshotSlot: Awaited<ReturnType<typeof readLatestConfigSnapshotAuditRecordAsync>> =
+    null;
+
+  const readSnapshotSlot = () =>
+    readLatestConfigSnapshotAuditRecordAsync(undefined, assertSourceLive);
+  const matchingSnapshot = (slot: typeof currentSnapshotSlot) =>
+    configSnapshotAuditRecordMatchesPath(slot, opts.watchPath) ? slot : null;
+  const updateAcceptedSnapshot = async (rawHash: string, authoredConfig: unknown) => {
+    const fingerprinted = await fingerprintConfigSnapshotAuthoredConfig(authoredConfig);
+    const updatedSlot = await upsertConfigSnapshotAuditRecordAsync(
+      {
+        configPath: opts.watchPath,
+        rawHash,
+        authoredConfig,
+        expectedSnapshot: currentSnapshotSlot,
+      },
+      assertSourceLive,
+    );
+    currentRawHash = rawHash;
+    currentFingerprintedAuthoredConfig = fingerprinted;
+    if (updatedSlot) {
+      currentSnapshotSlot = updatedSlot;
       return;
     }
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
+    currentSnapshotSlot = await readSnapshotSlot();
+    const accepted = matchingSnapshot(currentSnapshotSlot);
+    if (accepted) {
+      currentRawHash = accepted.rawHash;
+      currentFingerprintedAuthoredConfig = accepted.fingerprintedAuthoredConfig;
     }
-    const wait = settings.debounceMs;
-    debounceTimer = setTimeout(() => {
-      void runReload();
-    }, wait);
   };
 
-  const runReload = async () => {
+  const readCurrentInstallRecords = () =>
+    withPluginCache(createPluginCache(), loadInstalledPluginIndexInstallRecords);
+  let currentPluginInstallRecords: PluginInstallRecords = {};
+  let pluginDrainRetry: AbortController | undefined;
+  let deferredPluginApplication:
+    | {
+        snapshot: ConfigFileSnapshot;
+        error: PluginRuntimeApplicationError;
+        independentApplied?: true;
+        readyIds?: string[];
+      }
+    | undefined;
+  const clearDeferredPluginApplication = () => {
+    pluginDrainRetry?.abort();
+    pluginDrainRetry = undefined;
+    deferredPluginApplication = undefined;
+  };
+  const readPluginInstallRecords = opts.readPluginInstallRecords ?? readCurrentInstallRecords;
+  const appliedRevision = createConfigAppliedRevisionTracker({
+    onConfigApplied: (plan, nextConfig) =>
+      runAfterPluginLifecycleCommit(() => opts.onConfigApplied?.(plan, nextConfig)),
+    onRevisionApplied: opts.onConfigRevisionApplied,
+  });
+
+  const clearReloadTimer = () => {
+    reloadJob?.cancel();
+    reloadJob = null;
+  };
+  const schedule = (wait = pendingInProcessConfig ? 0 : settings.debounceMs) => {
+    if (stopped || !initialized || opts.scheduler.signal.aborted) {
+      return;
+    }
+    reloadJob = runInReloadContext(() =>
+      opts.scheduler.schedule({
+        id: "config:reload",
+        delayMs: Math.max(wait, leaseRetryDelayMs),
+        run: startTrackedReload,
+      }),
+    );
+  };
+
+  const applySnapshot = async (
+    sourceSnapshot: ConfigFileSnapshot,
+    candidate: GatewayConfigReloadCandidate | null,
+    initialEpoch: number,
+    {
+      pluginLifecycle,
+      onRuntimeCommitted,
+      assertInvokerOwned: pluginInvokerGuard,
+    }: {
+      pluginLifecycle?: GatewayReloadPlan["pluginLifecycle"];
+      onRuntimeCommitted?: () => void;
+      assertInvokerOwned?: () => void;
+    },
+  ) => {
+    const { hash: persistedHash } = sourceSnapshot;
+    const { afterWrite, runtimeRefresh, application } = candidate ?? {};
+    const settleRuntimeApplication = (result: GatewayHotReloadApplication = "applied") => {
+      const status = typeof result === "string" ? result : result.status;
+      settleCandidateApplications(
+        candidate,
+        opts.hasOutstandingGatewayRestart?.() ? "applied-restart-required" : status,
+      );
+    };
+    let observedInstallRecords: PluginInstallRecords | undefined;
+    let committedRuntimeConfig: OpenClawConfig | null = null;
+    const isCurrent = () => {
+      if (stopped) {
+        return false;
+      }
+      const pendingWrite = pendingInProcessConfig;
+      return !(
+        committedRuntimeConfig === null &&
+        !pluginLifecycle &&
+        candidate?.origin !== "write" &&
+        pendingWrite &&
+        (pendingWrite.application || pendingWrite.carriedApplications?.length) &&
+        configSourceSnapshotsMatch(sourceSnapshot, pendingWrite.snapshot)
+      );
+    };
+    const assertInvokerOwned = () => {
+      if (!committedRuntimeConfig) {
+        pluginInvokerGuard?.();
+      }
+    };
+    const assertPublication = (assertOwned: () => void) => {
+      assertOwned();
+      assertReloadPublicationCurrent(isCurrent(), false);
+    };
+    const assertCurrent = () => assertPublication(assertInvokerOwned);
+    const checkpointOwned = async (assertOwned: () => void) => assertPublication(assertOwned);
+    const checkpoint = () => checkpointOwned(assertInvokerOwned);
+    const completeApplication = (runtime?: PluginRuntimeApplication) => {
+      if (isCurrent() && source.observation.revision === initialEpoch) {
+        clearReloadTimer();
+        pending = false;
+        leaseRetryDelayMs = 0;
+        source.accept(initialEpoch);
+      }
+      return { runtime, isCurrent, sourceAccepted: true };
+    };
+    assertInvokerOwned();
+    try {
+      observedInstallRecords = await readPluginInstallRecords();
+    } catch (err) {
+      opts.log.warn(`config reload plugin install record check failed: ${String(err)}`);
+    }
+    await checkpoint();
+    await application?.prepare?.(assertCurrent);
+    await checkpoint();
+    const followUp = resolveConfigWriteFollowUp(pluginLifecycle ? undefined : afterWrite);
+    const deferred = pluginDrainRetry ? deferredPluginApplication : undefined;
+    const requested = pluginLifecycle
+      ? !pluginLifecycle.waitForDrain &&
+        (pluginLifecycle.reason === "enable" ||
+          pluginLifecycle.reason === "install" ||
+          pluginLifecycle.reason === "reload")
+        ? pluginLifecycle.pluginIds
+        : undefined
+      : deferred?.readyIds &&
+          !deferred.independentApplied &&
+          configSourceSnapshotsMatch(sourceSnapshot, deferred.snapshot)
+        ? deferred.readyIds
+        : undefined;
+    const activationIds =
+      deferred &&
+      requested &&
+      observedInstallRecords &&
+      !otherPluginArtifactsChanged(
+        currentPluginInstallRecords,
+        observedInstallRecords,
+        pluginLifecycle ? requested : [],
+      )
+        ? requested
+        : undefined;
+    let nextPluginInstallRecords = observedInstallRecords ?? currentPluginInstallRecords;
+    const target = await prepareConfigReloadTarget({
+      opts,
+      sourceSnapshot,
+      candidate,
+      deferred: !pluginLifecycle || activationIds ? deferred : undefined,
+      activationIds,
+      mixedEdit: !pluginLifecycle && activationIds !== undefined,
+      followUp,
+      currentConfig,
+      currentCompareConfig,
+      currentRuntimeEnvSourceConfig,
+    });
+    assertSourceLive();
+    assertInvokerOwned();
+    const {
+      independent,
+      preparedCandidate,
+      nextConfig,
+      nextSourceConfig,
+      nextCompareConfig,
+      nextConfigRevisionHash,
+    } = target;
+    let publishedRuntimeEnv: ConfigRuntimeEnvPublication | undefined;
+    let runtimeEnvCommitted = false;
+    const nextSettings = resolveSettings(nextConfig);
+    const commitPublishedRuntimeEnv = () => {
+      runtimeEnvCommitted = true;
+      publishedRuntimeEnv?.commit();
+      publishedRuntimeEnv = undefined;
+    };
+    const publishRuntimeBaseline = (config: OpenClawConfig, next = resolveSettings(config)) => {
+      currentConfig = config;
+      currentCompareConfig = nextCompareConfig;
+      currentRuntimeEnvSourceConfig = nextSourceConfig;
+      currentReapplyRuntimeOverlays = ownership.reapplyRuntimeOverlays;
+      currentRuntimeRefresh = ownership.runtimeRefresh;
+      currentPluginInstallRecords = nextPluginInstallRecords;
+      settings = next;
+    };
+    const ownership: GatewayConfigReloadTransactionOwnership = {
+      isCurrent,
+      hasNewerSourceObservation: () => source.observation.revision > initialEpoch,
+      checkpoint,
+      withRestartPreparation: (run) => withRestartPreparation(ownership, checkpointOwned, run),
+      assertInvokerOwned,
+      reapplyRuntimeOverlays: preparedCandidate?.reapplyRuntimeOverlays ?? ((config) => config),
+      ...(preparedCandidate?.runtimeEnv ? { runtimeEnv: preparedCandidate.runtimeEnv } : {}),
+      ...(runtimeRefresh ? { runtimeRefresh } : {}),
+      publishRuntimeEnv: () => {
+        assertCurrent();
+        if (runtimeEnvCommitted) {
+          return;
+        }
+        publishedRuntimeEnv ??= preparedCandidate?.runtimeEnv?.publish();
+      },
+      rollbackRuntimeEnv: () => {
+        if (runtimeEnvCommitted) {
+          return;
+        }
+        publishedRuntimeEnv?.();
+        publishedRuntimeEnv = undefined;
+      },
+      commitRuntimeEnv: commitPublishedRuntimeEnv,
+      markRuntimeCommitted: (runtimeConfig, plan) => {
+        commitPublishedRuntimeEnv();
+        onRuntimeCommitted?.();
+        runAfterPluginLifecycleCommit(() => opts.onRuntimeConfigCommitted?.(plan, runtimeConfig));
+        committedRuntimeConfig = runtimeConfig;
+        acceptedSourceSnapshot = undefined;
+        if (!independent) {
+          currentSourceConfig = nextSourceConfig;
+        }
+        publishRuntimeBaseline(runtimeConfig);
+        appliedRevision.defer(plan, nextConfigRevisionHash);
+      },
+    };
+    if (independent && !pluginLifecycle) {
+      nextPluginInstallRecords = currentPluginInstallRecords;
+    }
+    await checkpoint();
+    const { changedPaths, buildPlan } = resolveConfigReloadDelta(
+      target,
+      currentConfig,
+      currentCompareConfig,
+      currentPluginInstallRecords,
+      nextPluginInstallRecords,
+    );
+    await appliedRevision.flush(currentConfig);
+    await checkpoint();
+    let publishedSource: { rollback: () => Promise<void>; commit?: () => void } | undefined;
+    const unchanged = changedPaths.length === 0 && !pluginLifecycle;
+    const runtimeConfig = unchanged ? currentConfig : nextConfig;
+    const publishSource =
+      unchanged && opts.onEffectiveConfigUnchanged
+        ? async () => {
+            publishedSource ??= await opts.onEffectiveConfigUnchanged!(
+              runtimeConfig,
+              ownership,
+              nextSourceConfig,
+            );
+          }
+        : undefined;
+    const commitReloadBaseline = async (runtimeApplied = true) => {
+      await checkpoint();
+      await appliedRevision.flush(currentConfig);
+      await checkpoint();
+      const notifyCommitted = () =>
+        runAfterPluginLifecycleCommit(async () => {
+          opts.log.info(
+            `config source revision ${initialEpoch} accepted (${candidate?.origin ?? "file"})`,
+          );
+          opts.onReloadEnabledChange?.(nextSettings.mode !== "off");
+          if (changedPaths.length > 0) {
+            opts.onConfigCandidateCommitted?.({
+              path: opts.watchPath,
+              persistedHash: persistedHash ?? null,
+              changedPaths,
+            });
+          }
+          if (runtimeApplied && !unchanged) {
+            try {
+              await refreshConfigReloadSkills(currentConfig);
+            } catch (error) {
+              opts.log.warn(
+                `config applied, but skills discovery refresh failed: ${String(error)}`,
+              );
+            }
+          }
+        });
+      try {
+        await opts.onConfigAccepted?.(
+          committedRuntimeConfig ?? runtimeConfig,
+          ownership,
+          nextSourceConfig,
+          { runtimeApplied, ...(publishSource ? { publishSource } : {}) },
+        );
+        await checkpoint();
+        if (!publishedSource) {
+          await publishSource?.();
+        }
+        await checkpoint();
+        await updateAcceptedSnapshot(hashConfigRaw(sourceSnapshot.raw), sourceSnapshot.parsed);
+        await checkpoint();
+        currentSourceConfig = nextSourceConfig;
+        acceptedSourceSnapshot = sourceSnapshot;
+        if (!runtimeApplied) {
+          lastSourceOnly = {
+            hash: persistedHash ?? null,
+            config: nextConfig,
+            sourceConfig: nextSourceConfig,
+            reapplyRuntimeOverlays: ownership.reapplyRuntimeOverlays,
+            runtimeRefresh: ownership.runtimeRefresh,
+          };
+          await notifyCommitted();
+          return;
+        }
+        ownership.publishRuntimeEnv();
+        if (persistedHash === lastSourceOnly?.hash) {
+          lastSourceOnly = undefined;
+        }
+        if (!committedRuntimeConfig) {
+          publishRuntimeBaseline(runtimeConfig, nextSettings);
+        }
+        commitPublishedRuntimeEnv();
+      } catch (error) {
+        ownership.rollbackRuntimeEnv();
+        await publishedSource?.rollback();
+        throw error;
+      }
+      await notifyCommitted();
+    };
+    if (unchanged) {
+      if (
+        candidate &&
+        acceptedSourceSnapshot &&
+        persistedHash !== lastSourceOnly?.hash &&
+        configSourceSnapshotsMatch(sourceSnapshot, acceptedSourceSnapshot) &&
+        followUp.mode === "auto" &&
+        !runtimeRefresh?.includeAuthStoreRefs &&
+        !runtimeRefresh?.requireImmediateApplication &&
+        !candidateApplications(candidate).some(
+          (claim) => claim.prepare || claim.requireImmediateApplication,
+        )
+      ) {
+        await acceptCurrentRuntimeEcho(initialEpoch, sourceSnapshot, true, assertInvokerOwned);
+        settleRuntimeApplication();
+        return completeApplication();
+      }
+      await commitReloadBaseline();
+      clearDeferredPluginApplication();
+      publishedSource?.commit?.();
+      opts.onConfigRevisionApplied?.(nextConfigRevisionHash);
+      settleRuntimeApplication();
+      return completeApplication();
+    }
+
+    opts.log.info(
+      changedPaths.length > 0
+        ? `config change detected; evaluating reload (${changedPaths.join(", ")})`
+        : "plugin metadata changed with identical config; applying plugin lifecycle",
+    );
+    const acceptSourceOnly = async (message: string) => {
+      opts.log.info(message);
+      await commitReloadBaseline(false);
+      settleCandidateApplications(candidate, "failed");
+      return completeApplication();
+    };
+    if (followUp.mode === "none") {
+      return acceptSourceOnly(`config reload skipped by writer intent (${followUp.reason})`);
+    }
+    const plan = await buildPlan(pluginLifecycle);
+    await checkpoint();
+    if (nextSettings.mode === "off" && !pluginLifecycle) {
+      return acceptSourceOnly("config reload disabled (gateway.reload.mode=off)");
+    }
+    if (followUp.requiresRestart) {
+      plan.restartGateway = true;
+      plan.restartReasons.push(followUp.reason);
+    }
+    if (application?.requireImmediateApplication && (plan.restartGateway || plan.reloadPlugins)) {
+      throw new Error(
+        "The plugin or restart requirement changed before activation. Complete that update separately, then retry the saved sign-in.",
+      );
+    }
+    if (plan.restartGateway) {
+      await opts.onConfigChange?.(plan, nextConfig);
+      await opts.onRestart(plan, nextConfig, ownership, nextSourceConfig);
+      await commitReloadBaseline();
+      settleCandidateApplications(candidate, "restart-pending");
+      return completeApplication();
+    }
+
+    if (
+      !independent &&
+      !pluginLifecycle &&
+      deferred &&
+      deferredPluginApplication === deferred &&
+      configSourceSnapshotsMatch(sourceSnapshot, deferred.snapshot)
+    ) {
+      if (deferred.independentApplied) {
+        for (const claim of candidateApplications(candidate)) {
+          if (claim.isCarriedBy?.(currentRuntimeEnvSourceConfig)) {
+            claim.settle("applied");
+          }
+        }
+      }
+      throw deferred.error;
+    }
+    if (!independent) {
+      clearDeferredPluginApplication();
+    }
+    const applyRuntime = isNoopGatewayReloadPlan(plan) ? opts.onNoopConfigCommit : opts.onHotReload;
+    await opts.onConfigChange?.(plan, nextConfig);
+    let applicationStatus: void | GatewayHotReloadApplication;
+    try {
+      applicationStatus = await applyRuntime(plan, nextConfig, ownership, nextSourceConfig);
+    } catch (error) {
+      ownership.rollbackRuntimeEnv();
+      if (!pluginLifecycle && isDeferredPluginApplication(error)) {
+        const { instances, retirements } = error.cause;
+        const readyIds = instances
+          .filter((instance) => !instance.retainedWorkCount && !instance.ordinaryCallCount)
+          .map((instance) => instance.pluginId);
+        deferredPluginApplication = { snapshot: sourceSnapshot, error };
+        if (
+          !independent &&
+          !retirements.length &&
+          readyIds.length &&
+          readyIds.length < instances.length
+        ) {
+          deferredPluginApplication.readyIds = readyIds;
+          pending = true;
+        }
+      }
+      throw error;
+    }
+    await checkpoint();
+    await appliedRevision.apply(plan, nextConfig, nextConfigRevisionHash);
+    const runtime =
+      typeof applicationStatus === "object" && applicationStatus.status === "applied"
+        ? applicationStatus.runtime
+        : undefined;
+    if (independent && deferred) {
+      ownership.publishRuntimeEnv();
+      commitPublishedRuntimeEnv();
+      currentConfig = committedRuntimeConfig ?? nextConfig;
+      currentCompareConfig = nextCompareConfig;
+      currentRuntimeEnvSourceConfig = nextSourceConfig;
+      if (deferredPluginApplication === deferred) {
+        deferred.snapshot = sourceSnapshot;
+        deferred.independentApplied = true;
+      }
+      settleIndependentConfigApplications(
+        candidate,
+        nextSourceConfig,
+        applicationStatus,
+        deferred.error.message,
+      );
+      if (runtime) {
+        currentPluginInstallRecords = nextPluginInstallRecords;
+      }
+      return { runtime, isCurrent, sourceAccepted: false };
+    }
+    await commitReloadBaseline();
+    settleRuntimeApplication(applicationStatus ?? "applied");
+    return completeApplication(runtime);
+  };
+
+  const runAcceptedTransaction = async (
+    run: () => Promise<void>,
+    candidate?: GatewayConfigReloadCandidate,
+  ) => {
+    const runTransaction = opts.runTransaction;
+    const transaction = () => runWithCandidateWaitingRoots(run, candidate);
+    await runOutsideSetupCredentialAccess(() =>
+      runTransaction ? runTransaction(transaction) : transaction(),
+    );
+  };
+
+  const acceptCurrentRuntimeEcho = async (
+    transactionEpoch: number,
+    snapshot: ConfigFileSnapshot,
+    runtimeApplied: boolean,
+    assertLeaseOwned: () => void,
+  ) => {
+    const sourceOnly = runtimeApplied ? undefined : lastSourceOnly;
+    const runtimeRefresh = runtimeApplied ? currentRuntimeRefresh : sourceOnly?.runtimeRefresh;
+    const checkpointOwned = async (assertOwned: () => void) => {
+      if (stopped || source.observation.revision !== transactionEpoch) {
+        throw new GatewayConfigReloadSupersededError();
+      }
+      assertOwned();
+    };
+    const ownership: GatewayConfigReloadTransactionOwnership = {
+      isCurrent: () => !stopped && source.observation.revision === transactionEpoch,
+      hasNewerSourceObservation: () => source.observation.revision > transactionEpoch,
+      checkpoint: () => checkpointOwned(assertLeaseOwned),
+      withRestartPreparation: (run) => withRestartPreparation(ownership, checkpointOwned, run),
+      reapplyRuntimeOverlays: sourceOnly?.reapplyRuntimeOverlays ?? currentReapplyRuntimeOverlays,
+      publishRuntimeEnv: () => {},
+      rollbackRuntimeEnv: () => {},
+      commitRuntimeEnv: () => {},
+      ...(runtimeRefresh ? { runtimeRefresh } : {}),
+      markRuntimeCommitted: () => {},
+    };
+    await appliedRevision.flush(currentConfig);
+    assertLeaseOwned();
+    if (!ownership.isCurrent()) {
+      throw new GatewayConfigReloadSupersededError();
+    }
+    await opts.onConfigAccepted?.(
+      sourceOnly?.config ?? currentConfig,
+      ownership,
+      sourceOnly?.sourceConfig ?? currentSourceConfig,
+      { runtimeApplied },
+    );
+    assertLeaseOwned();
+    if (!ownership.isCurrent()) {
+      throw new GatewayConfigReloadSupersededError();
+    }
+    if (snapshot.valid && typeof snapshot.hash === "string") {
+      await updateAcceptedSnapshot(hashConfigRaw(snapshot.raw), snapshot.parsed);
+    }
+  };
+
+  const runReload = async (assertLeaseOwned: () => void) => {
     if (stopped) {
       return;
     }
@@ -295,94 +715,552 @@ export function startGatewayConfigReloader(opts: {
       return;
     }
     running = true;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-    try {
-      const snapshot = await opts.readSnapshot();
-      if (!snapshot.valid) {
-        const issues = snapshot.issues.map((issue) => `${issue.path}: ${issue.message}`).join(", ");
-        opts.log.warn(`config reload skipped (invalid config): ${issues}`);
-        return;
-      }
-      const nextConfig = snapshot.config;
-      const changedPaths = diffConfigPaths(currentConfig, nextConfig);
-      currentConfig = nextConfig;
-      settings = resolveGatewayReloadSettings(nextConfig);
-      if (changedPaths.length === 0) {
-        return;
-      }
-
-      opts.log.info(`config change detected; evaluating reload (${changedPaths.join(", ")})`);
-      const plan = buildGatewayReloadPlan(changedPaths);
-      if (settings.mode === "off") {
-        opts.log.info("config reload disabled (gateway.reload.mode=off)");
-        return;
-      }
-      if (settings.mode === "restart") {
-        if (!restartQueued) {
-          restartQueued = true;
-          opts.onRestart(plan, nextConfig);
+    pending = false;
+    clearReloadTimer();
+    const pendingWrite = pendingInProcessConfig;
+    const savedCandidate = pendingWrite ?? retryCandidate;
+    let attemptedCandidate = savedCandidate;
+    const applyReload = (
+      snapshot: ConfigFileSnapshot,
+      epoch: number,
+      candidate: GatewayConfigReloadCandidate | null,
+    ) =>
+      runAcceptedTransaction(async () => {
+        if (pendingWrite) {
+          assertConfigReloadWriteSnapshot(snapshot);
+          if (
+            source.observation.writerRevision > epoch ||
+            snapshot.hash !== pendingWrite.persistedHash ||
+            diffConfigPaths(snapshot.sourceConfig, pendingWrite.compareConfig).length > 0
+          ) {
+            throw new GatewayConfigReloadSupersededError();
+          }
         }
-        return;
-      }
-      if (plan.restartGateway) {
-        if (settings.mode === "hot") {
-          opts.log.warn(
-            `config reload requires gateway restart; hot mode ignoring (${plan.restartReasons.join(
-              ", ",
-            )})`,
+        const applied = await applySnapshot(snapshot, candidate, epoch, {
+          assertInvokerOwned: assertLeaseOwned,
+        });
+        activeConfigCandidate = null;
+        if (candidate) {
+          await source.acceptPaths(snapshot.includedPaths ?? []);
+        }
+        if (applied.sourceAccepted && applied.isCurrent()) {
+          await promoteAcceptedConfigSnapshot(
+            snapshot,
+            candidate?.origin === "write" ? "in-process-write" : "valid-config",
+            opts,
           );
-          return;
         }
-        if (!restartQueued) {
-          restartQueued = true;
-          opts.onRestart(plan, nextConfig);
+      }, candidate ?? undefined);
+    try {
+      if (pendingWrite) {
+        pendingInProcessConfig = null;
+        activeConfigCandidate = pendingWrite;
+        missingConfigRetries = 0;
+        await applyReload(pendingWrite.snapshot, pendingWrite.epoch, pendingWrite);
+        return;
+      }
+      const transactionEpoch = source.observation.revision;
+      const snapshot = await source.readSnapshot();
+      if (source.observation.revision !== transactionEpoch) {
+        throw new GatewayConfigReloadSupersededError();
+      }
+      if (!snapshot.exists) {
+        if (missingConfigRetries < MISSING_CONFIG_MAX_RETRIES) {
+          missingConfigRetries += 1;
+          source.observe();
+          opts.log.info(
+            `config reload retry (${missingConfigRetries}/${MISSING_CONFIG_MAX_RETRIES}): config file not found`,
+          );
+          schedule(MISSING_CONFIG_RETRY_DELAY_MS);
+        } else {
+          opts.log.warn("config reload skipped (config file not found)");
+          settleCandidateApplications(savedCandidate, "failed");
+        }
+        await appliedRevision.flush(currentConfig);
+        return;
+      }
+      missingConfigRetries = 0;
+      await source.observePaths(snapshot.includedPaths ?? []);
+      const observedRawHash = hashConfigRaw(snapshot.raw);
+      const previousObservedRawHash = lastObservedRawHash;
+      const newObservedRawHash = observedRawHash !== previousObservedRawHash;
+      lastObservedRawHash = observedRawHash;
+      if (
+        savedCandidate &&
+        snapshot.valid &&
+        configSourceSnapshotsMatch(snapshot, savedCandidate.snapshot)
+      ) {
+        retryCandidate = null;
+        activeConfigCandidate = savedCandidate;
+        await applyReload(snapshot, transactionEpoch, savedCandidate);
+        return;
+      }
+      let observedCandidate: GatewayConfigReloadCandidate | null = null;
+      if (retryCandidate === savedCandidate) {
+        observedCandidate = createObservedCandidate(snapshot, transactionEpoch, [savedCandidate]);
+        retryCandidate = null;
+      }
+      attemptedCandidate = observedCandidate;
+      activeConfigCandidate = observedCandidate;
+      if (
+        !observedCandidate &&
+        acceptedSourceSnapshot &&
+        configSourceSnapshotsMatch(snapshot, acceptedSourceSnapshot)
+      ) {
+        await runAcceptedTransaction(() =>
+          acceptCurrentRuntimeEcho(
+            transactionEpoch,
+            snapshot,
+            snapshot.hash !== lastSourceOnly?.hash,
+            assertLeaseOwned,
+          ),
+        );
+        source.accept(transactionEpoch);
+        if (snapshot.valid) {
+          await source.acceptPaths(snapshot.includedPaths ?? []);
         }
         return;
       }
-
-      await opts.onHotReload(plan, nextConfig);
-    } catch (err) {
-      opts.log.error(`config reload failed: ${String(err)}`);
-    } finally {
-      running = false;
-      if (pending) {
-        pending = false;
-        schedule();
+      acceptedSourceSnapshot = undefined;
+      if (!snapshot.valid) {
+        const issues = formatConfigIssueLines(snapshot.issues, "", { normalizeRoot: true });
+        if (newObservedRawHash) {
+          await appendExternalAudit({
+            detectedBy: "watch",
+            previousHash: previousObservedRawHash,
+            nextHash: observedRawHash,
+            valid: false,
+            issues: capConfigAuditIssues(issues),
+          });
+        }
+        opts.log.warn(`config reload skipped (invalid config): ${issues.join(", ")}`);
+        await appliedRevision.flush(currentConfig);
+        return;
       }
+      const externalChangedPaths = diffConfigPaths(currentSourceConfig, snapshot.sourceConfig);
+      const fingerprintedAuthoredChangedPaths = diffConfigPaths(
+        currentFingerprintedAuthoredConfig,
+        await fingerprintConfigSnapshotAuthoredConfig(snapshot.parsed),
+      );
+      const journalChangedPaths = [
+        ...new Set([...externalChangedPaths, ...fingerprintedAuthoredChangedPaths]),
+      ];
+      const matchingWriterSlot = matchingSnapshot(await readSnapshotSlot());
+      if (
+        newObservedRawHash &&
+        (observedRawHash === currentRawHash || matchingWriterSlot?.rawHash !== observedRawHash)
+      ) {
+        await appendExternalAudit({
+          detectedBy: "watch",
+          previousHash: previousObservedRawHash,
+          nextHash: observedRawHash,
+          valid: true,
+          ...describeAuditChange(journalChangedPaths),
+        });
+      }
+      await applyReload(snapshot, transactionEpoch, observedCandidate);
+      if (!observedCandidate) {
+        await source.acceptPaths(snapshot.includedPaths ?? []);
+      }
+    } catch (err) {
+      const superseded = isConfigReloadSuperseded(err);
+      if (superseded && pendingWrite && source.observation.revision > pendingWrite.epoch) {
+        pending = true;
+      }
+      if (superseded && pendingInProcessConfig) {
+        pendingInProcessConfig.carriedApplications = [
+          ...(pendingInProcessConfig.carriedApplications ?? []),
+          ...transferCandidateApplications(
+            attemptedCandidate,
+            pendingInProcessConfig.compareConfig,
+          ),
+        ];
+      }
+      if (attemptedCandidate && !pendingInProcessConfig && !retryCandidate) {
+        const saved = attemptedCandidate === savedCandidate;
+        const current = source.observation.writerRevision <= attemptedCandidate.epoch;
+        if (saved ? !pendingWrite || current : superseded && current) {
+          retryCandidate = attemptedCandidate;
+          pending ||= !saved;
+        }
+      }
+      if (superseded) {
+        if (retryCandidate !== attemptedCandidate) {
+          settleCandidateApplications(attemptedCandidate, "superseded");
+        }
+        opts.log.info(`config reload superseded: ${String(err)}`);
+      } else {
+        pluginDrainRetry = reportConfigReloadFailure({
+          error: err,
+          candidate: attemptedCandidate,
+          retry: pluginDrainRetry,
+          signal: lifecycle.signal,
+          onIdle: () => {
+            pluginDrainRetry = undefined;
+            deferredPluginApplication = undefined;
+            schedule();
+          },
+          log: opts.log,
+        });
+      }
+    } finally {
+      activeConfigCandidate = null;
+      running = false;
     }
   };
 
-  const watcher = chokidar.watch(opts.watchPath, {
-    ignoreInitial: true,
-    awaitWriteFinish: { stabilityThreshold: 200, pollInterval: 50 },
-    usePolling: Boolean(process.env.VITEST),
-  });
+  function trackReload(reload: Promise<unknown>): void {
+    activeReloads.add(reload);
+    void reload.then(
+      () => activeReloads.delete(reload),
+      () => activeReloads.delete(reload),
+    );
+  }
 
-  watcher.on("add", schedule);
-  watcher.on("change", schedule);
-  watcher.on("unlink", schedule);
-  let watcherClosed = false;
-  watcher.on("error", (err) => {
-    if (watcherClosed) {
+  function startTrackedReload(): void | Promise<void> {
+    if (stopped) {
       return;
     }
-    watcherClosed = true;
-    opts.log.warn(`config watcher error: ${String(err)}`);
-    void watcher.close().catch(() => {});
+    if (running || watcherReload) {
+      pending = true;
+      return;
+    }
+    let enteredReload = false;
+    const reload = runOutsidePluginLifecycleLease(() =>
+      withPluginLifecycleLeaseAsync(
+        { signal: lifecycle.signal, processBound: true },
+        async (lease) => {
+          await lease.assertOwned();
+          enteredReload = true;
+          leaseRetryDelayMs = 0;
+          await runReload(() => lease.assertCurrent());
+        },
+      ),
+    ).catch((error: unknown) => {
+      if (stopped) {
+        return;
+      }
+      if (
+        !enteredReload &&
+        leaseRetryDelayMs < LEASE_RETRY_MAX_DELAY_MS &&
+        error instanceof OpenClawStateLeaseAcquisitionError &&
+        error.outcome.kind === "store-unavailable" &&
+        (error.outcome.reason === "lifecycle-busy" || error.outcome.reason === "sqlite-busy")
+      ) {
+        pending = true;
+        leaseRetryDelayMs = Math.min(
+          LEASE_RETRY_MAX_DELAY_MS,
+          leaseRetryDelayMs ? leaseRetryDelayMs * 2 : LEASE_RETRY_INITIAL_DELAY_MS,
+        );
+        opts.log.warn(`config reload retry in ${leaseRetryDelayMs}ms: ${String(error)}`);
+      } else {
+        if (!enteredReload) {
+          settleCandidateApplications(pendingInProcessConfig, "failed");
+          settleCandidateApplications(retryCandidate, "failed");
+          pending = false;
+          clearReloadTimer();
+        }
+        leaseRetryDelayMs = 0;
+        opts.log.error(formatConfigReloadFailure(error));
+      }
+    });
+    watcherReload = reload;
+    trackReload(reload);
+    void reload.then(() => {
+      watcherReload = undefined;
+      if (pending && !running) {
+        pending = false;
+        schedule();
+      }
+      wakeStartupDrain();
+    });
+    return reload;
+  }
+
+  const applyPluginLifecycleChange: PluginLifecycleRuntimeApply = (params) => {
+    const operationId = randomUUID();
+    const operation: Promise<PluginRuntimeApplication> = pluginOperationTail.then(async () => {
+      params.assertInvokerOwned?.();
+      await prepared;
+      params.assertInvokerOwned?.();
+      for (;;) {
+        const reload = watcherReload;
+        if (!running || !reload) {
+          break;
+        }
+        await reload;
+      }
+      params.assertInvokerOwned?.();
+      if (stopped) {
+        throw new Error("Gateway plugin lifecycle is stopped.");
+      }
+      running = true;
+      pending ||= reloadJob !== null;
+      clearReloadTimer();
+      const retriedCandidate = retryCandidate;
+      let candidate = pendingInProcessConfig ?? retriedCandidate;
+      let committed = false;
+      try {
+        const expectedSourceConfig = params.write
+          ? params.write.persistedSourceConfig
+          : params.config;
+        source.observe(undefined, false);
+        const epoch = source.observation.revision;
+        const snapshot = await source.readSnapshot(undefined, () =>
+          opts.readSnapshot(currentRuntimeEnvSourceConfig, { allowCurrentPluginMetadata: false }),
+        );
+        params.assertInvokerOwned?.();
+        if (!snapshot.valid || !snapshot.exists) {
+          throw new Error("Plugin runtime application requires a valid persisted config.");
+        }
+        if (
+          !expectedSourceConfig ||
+          (params.write &&
+            (typeof params.write.persistedHash !== "string" ||
+              snapshot.hash !== params.write.persistedHash)) ||
+          diffConfigPaths(snapshot.sourceConfig, expectedSourceConfig).length > 0
+        ) {
+          throw new GatewayConfigReloadSupersededError();
+        }
+        if (pendingInProcessConfig === candidate) {
+          pendingInProcessConfig = null;
+        }
+        if (source.observation.writerRevision > epoch) {
+          throw new GatewayConfigReloadSupersededError();
+        }
+        const queued = [candidate, retryCandidate];
+        const exact = queued.find(
+          (entry) => entry && configSourceSnapshotsMatch(snapshot, entry.snapshot),
+        );
+        const observed = createObservedCandidate(
+          snapshot,
+          epoch,
+          queued.filter((entry) => entry !== exact),
+        );
+        candidate = exact ?? observed;
+        if (exact && observed) {
+          exact.carriedApplications = [
+            ...(exact.carriedApplications ?? []),
+            ...(observed.carriedApplications ?? []),
+          ];
+        }
+        retryCandidate = null;
+        activeConfigCandidate = candidate;
+        const applied = await runWithCandidateWaitingRoots(
+          () =>
+            applySnapshot(snapshot, candidate, epoch, {
+              pluginLifecycle: {
+                pluginIds: params.pluginIds,
+                reason: params.reason,
+                operationId,
+                ...(params.waitForDrain
+                  ? { waitForDrain: true, drainSignal: params.drainSignal }
+                  : {}),
+                expectedSourceDigests: params.expectedSourceDigests,
+                reloadGroups: params.reloadGroups,
+              },
+              onRuntimeCommitted: () => {
+                committed = true;
+              },
+              assertInvokerOwned: params.assertInvokerOwned,
+            }),
+          candidate,
+        );
+        if (!applied.runtime) {
+          throw new Error("Plugin runtime application did not produce a completed receipt.");
+        }
+        await source.acceptPaths(snapshot.includedPaths ?? []);
+        if (applied.sourceAccepted && applied.isCurrent()) {
+          await promoteAcceptedConfigSnapshot(snapshot, "plugin-lifecycle", opts);
+        }
+        return applied.runtime;
+      } catch (error) {
+        if (candidate === retriedCandidate && !pendingInProcessConfig && !retryCandidate) {
+          retryCandidate = candidate;
+        }
+        settleCandidateApplications(candidate, "failed");
+        if (error instanceof PluginRuntimeApplicationError) {
+          throw error;
+        }
+        throw new PluginRuntimeApplicationError(
+          String(error),
+          {
+            operationId,
+            generation: getPluginRuntimeGeneration(),
+            pluginIds: [...params.pluginIds],
+            phase: "prepare",
+            committed,
+          },
+          { cause: error },
+        );
+      } finally {
+        activeConfigCandidate = null;
+        running = false;
+        if (pending || pendingInProcessConfig) {
+          pending = false;
+          schedule();
+        }
+        wakeStartupDrain();
+      }
+    });
+    pluginOperationTail = operation.catch(() => {});
+    trackReload(operation);
+    return operation;
+  };
+
+  const source = createConfigSource({
+    path: opts.watchPath,
+    includedPaths: opts.initialIncludedPaths,
+    readSnapshot: () => opts.readSnapshot(currentRuntimeEnvSourceConfig),
+    subscribeToWrites: opts.subscribeToWrites,
+    log: opts.log,
+    onReady: (isCurrent) => {
+      opts.onWatcherReady?.();
+      initialReconcile = reconcileInitialConfigSource({
+        source,
+        isCurrent,
+        getAcceptedSource: () => ({ rawHash: currentRawHash, config: currentSourceConfig }),
+        initialIncludedPaths: opts.initialIncludedPaths,
+        log: opts.log,
+      });
+      trackReload(initialReconcile);
+    },
+    onObserved: (observation) => {
+      opts.onConfigCandidateObserved?.();
+      const event = observation.write;
+      if (!event) {
+        schedule(activeConfigCandidate ? 0 : undefined);
+        return;
+      }
+      const application = getRuntimeConfigWriteApplication(event)?.claim();
+      const pendingRestartIntent = [
+        pendingInProcessConfig,
+        activeConfigCandidate,
+        retryCandidate,
+      ].find((candidate) => candidate?.afterWrite?.mode === "restart")?.afterWrite;
+      const carriedApplications = [...new Set([pendingInProcessConfig, retryCandidate])].flatMap(
+        (candidate) => transferCandidateApplications(candidate, event.sourceConfig),
+      );
+      retryCandidate = null;
+      const afterWrite =
+        pendingRestartIntent && event.afterWrite?.mode !== "restart"
+          ? pendingRestartIntent
+          : event.afterWrite;
+      pendingInProcessConfig = {
+        origin: "write",
+        config: event.runtimeConfig,
+        compareConfig: event.sourceConfig,
+        persistedHash: event.persistedHash,
+        snapshot: event.snapshot,
+        afterWrite,
+        ...(event.preparedCandidate ? { preparedCandidate: event.preparedCandidate } : {}),
+        ...(event.runtimeRefresh ? { runtimeRefresh: event.runtimeRefresh } : {}),
+        ...(application ? { application } : {}),
+        carriedApplications,
+        epoch: observation.revision,
+      };
+      schedule(0);
+    },
   });
 
+  const prepared = (async () => {
+    currentFingerprintedAuthoredConfig = await fingerprintConfigSnapshotAuthoredConfig(
+      opts.initialAuthoredConfig,
+    );
+    const initialCandidate = opts.prepareConfigCandidate
+      ? await opts.prepareConfigCandidate({
+          runtimeConfig: opts.initialConfig,
+          sourceConfig: initialSourceConfig,
+          previousSourceConfig: initialSourceConfig,
+        })
+      : undefined;
+    const initialPluginInstallRecords =
+      opts.initialPluginInstallRecords ?? (await readCurrentInstallRecords());
+    assertSourceLive();
+    currentConfig = initialCandidate?.runtimeConfig ?? opts.initialConfig;
+    currentCompareConfig = initialCandidate?.compareConfig ?? initialSourceConfig;
+    currentReapplyRuntimeOverlays =
+      initialCandidate?.reapplyRuntimeOverlays ?? ((config) => config);
+    settings = resolveSettings(currentConfig);
+    opts.onReloadEnabledChange?.(settings.mode !== "off");
+    currentSnapshotSlot = await readSnapshotSlot();
+    if (source.observation.revision === 0) {
+      const priorSnapshot = matchingSnapshot(currentSnapshotSlot);
+      const rawHash = opts.initialSnapshotRawHash;
+      const valid = rawHash !== null && opts.initialSnapshotValid;
+      if (priorSnapshot && priorSnapshot.rawHash !== rawHash) {
+        if (!valid) {
+          currentRawHash = priorSnapshot.rawHash;
+          currentFingerprintedAuthoredConfig = priorSnapshot.fingerprintedAuthoredConfig;
+        }
+        await appendExternalAudit({
+          detectedBy: "startup",
+          previousHash: priorSnapshot.rawHash,
+          nextHash: rawHash,
+          valid,
+          ...(valid
+            ? describeAuditChange(
+                diffConfigPaths(
+                  priorSnapshot.fingerprintedAuthoredConfig,
+                  currentFingerprintedAuthoredConfig,
+                ),
+              )
+            : {
+                issues: capConfigAuditIssues(
+                  rawHash === null
+                    ? ["config file missing"]
+                    : formatConfigIssueLines(opts.initialSnapshotIssues, "", {
+                        normalizeRoot: true,
+                      }),
+                ),
+              }),
+        });
+      }
+      if (valid) {
+        await updateAcceptedSnapshot(rawHash, opts.initialAuthoredConfig);
+      }
+    }
+    currentPluginInstallRecords = initialPluginInstallRecords;
+    initialized = true;
+    await source.start();
+    await initialReconcile;
+    if (pendingInProcessConfig || pending) {
+      schedule(0);
+    }
+  })();
+  const ready = (async () => {
+    await prepared;
+    for (;;) {
+      await source.whenSettled();
+      if (stopped || (!reloadJob && !watcherReload && !running)) {
+        break;
+      }
+      await new Promise<void>((resolve) => {
+        wakeStartup = resolve;
+      });
+    }
+    assertSourceLive();
+    readyCompleted = true;
+  })();
+
   return {
+    ready,
+    isReady: () => readyCompleted,
+    applyPluginLifecycleChange,
+    isReloading: () => activeReloads.size > 0,
     stop: async () => {
       stopped = true;
-      if (debounceTimer) {
-        clearTimeout(debounceTimer);
-      }
-      debounceTimer = null;
-      watcherClosed = true;
-      await watcher.close().catch(() => {});
+      wakeStartupDrain();
+      lifecycle.abort(new GatewayConfigReloadSupersededError());
+      settleCandidateApplications(pendingInProcessConfig, "stopped");
+      settleCandidateApplications(activeConfigCandidate, "stopped");
+      settleCandidateApplications(retryCandidate, "stopped");
+      clearReloadTimer();
+      await source.stop();
+      await ready.catch(() => {});
+      await Promise.all(activeReloads);
+      deferredPluginApplication = undefined;
     },
+    hotReloadStatus: () => (initialized ? source.status() : undefined),
   };
 }

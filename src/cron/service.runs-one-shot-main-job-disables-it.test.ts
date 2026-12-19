@@ -1,470 +1,430 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HeartbeatRunResult } from "../infra/heartbeat-wake.js";
-import { CronService } from "./service.js";
+import { expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement, createDeferred } from "../../test/helpers/promise.js";
+import {
+  createGatewaySchedulerClock,
+  createTestGatewayScheduler,
+} from "../test-utils/gateway-scheduler-clock.js";
+import { advanceCronActiveJobGeneration } from "./active-jobs.js";
+import { resolveStaleCronDeliveryError } from "./isolated-agent/delivery-dispatch-policy.js";
+import { readCronRunHistoryPageForTests } from "./run-history.test-support.js";
+import { cronTestDeps, cronTestInput } from "./service.fixture-builders.test-support.js";
+import type { CronEvent } from "./service.js";
+import {
+  createCronServiceWithStateForTest,
+  setupCronServiceSuite,
+} from "./service.test-harness.js";
+import { createHeldCronRunner } from "./service/ops.test-support.js";
+import type { CronServiceDeps } from "./service/state.js";
+import { onTimer } from "./service/timer.test-support.js";
+import { cronStoreKey } from "./store/key.js";
+import type { CronJobCreate } from "./types.js";
 
-const noopLogger = {
-  debug: vi.fn(),
-  info: vi.fn(),
-  warn: vi.fn(),
-  error: vi.fn(),
-};
+const { makeStorePath } = setupCronServiceSuite({ prefix: "cron-one-shot-" });
+const atMs = Date.parse("2025-12-13T00:00:02.000Z");
+const mainJob = (overrides: Partial<CronJobCreate> = {}) =>
+  cronTestInput({
+    name: "one-shot",
+    schedule: { kind: "at", at: new Date(atMs).toISOString() },
+    sessionTarget: "main",
+    wakeMode: "now",
+    payload: { kind: "systemEvent", text: "hello" },
+    ...overrides,
+  });
+const isolatedJob = (overrides: Partial<CronJobCreate> = {}) =>
+  mainJob({
+    sessionTarget: "isolated",
+    payload: { kind: "agentTurn", message: "do it" },
+    delivery: { mode: "announce" },
+    ...overrides,
+  });
 
-async function makeStorePath() {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-cron-"));
+async function fixture(
+  options: Partial<Pick<CronServiceDeps, "runIsolatedAgentJob" | "runSessionEvent" | "nowMs">> = {},
+) {
+  const store = await makeStorePath();
+  const clock = createGatewaySchedulerClock(Date.now());
+  const finished = createDeferred<CronEvent>();
+  const runSessionEvent = vi.fn<NonNullable<CronServiceDeps["runSessionEvent"]>>(
+    options.runSessionEvent ?? (async () => ({ status: "ok" })),
+  );
+  const deps = cronTestDeps({
+    ...options,
+    storePath: store.storePath,
+    runSessionEvent,
+    scheduler: createTestGatewayScheduler(clock.clock),
+    nowMs: options.nowMs,
+    onEvent: (event) => {
+      if (event.action === "finished") {
+        finished.resolve(event);
+      }
+    },
+  });
+  let owner = createCronServiceWithStateForTest(deps);
+  const interruptedOwners: (typeof owner)[] = [];
+  await owner.cron.start();
+  const tick = async (at: number) => {
+    clock.setTime(at);
+    await onTimer(owner.state);
+  };
   return {
-    storePath: path.join(dir, "cron", "jobs.json"),
-    cleanup: async () => {
-      await fs.rm(dir, { recursive: true, force: true });
+    deps,
+    tick,
+    finished: finished.promise,
+    get cron() {
+      return owner.cron;
+    },
+    async run(input: CronJobCreate) {
+      const job = await owner.cron.add(input);
+      expect(job.state.nextRunAtMs).toBe(atMs);
+      await tick(atMs);
+      return { job, event: await finished.promise };
+    },
+    history: (jobId: string) =>
+      readCronRunHistoryPageForTests({ storeKey: cronStoreKey(store.storePath), jobId }).entries,
+    async restart(scheduler = createTestGatewayScheduler(clock.clock), interrupted = false) {
+      owner.cron.stop();
+      if (interrupted) {
+        interruptedOwners.push(owner);
+        advanceCronActiveJobGeneration();
+      } else {
+        await owner.cron.waitForIdle();
+      }
+      owner = createCronServiceWithStateForTest({ ...deps, scheduler });
+      await owner.cron.start();
+    },
+    async [Symbol.asyncDispose]() {
+      await owner.cron.status();
+      owner.cron.stop();
+      await owner.cron.waitForIdle();
+      await Promise.all(interruptedOwners.map(({ cron }) => cron.waitForIdle()));
+      await store.cleanup();
     },
   };
 }
 
-describe("CronService", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2025-12-13T00:00:00.000Z"));
-    noopLogger.debug.mockClear();
-    noopLogger.info.mockClear();
-    noopLogger.warn.mockClear();
-    noopLogger.error.mockClear();
-  });
+it("disables a retained one-shot after success and does not replay it when re-enabled", async () => {
+  await using f = await fixture();
+  const { job } = await f.run(mainJob({ deleteAfterRun: false }));
+  expect(f.cron.getJob(job.id)?.enabled).toBe(false);
+  expect(f.deps.enqueueSystemEvent).not.toHaveBeenCalled();
+  expect((await f.cron.update(job.id, { enabled: true })).state.nextRunAtMs).toBeUndefined();
+  await f.tick(atMs + 1_000);
+  expect(f.deps.runSessionEvent).toHaveBeenCalledOnce();
+});
 
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("runs a one-shot main job and disables it after success when requested", async () => {
-    const store = await makeStorePath();
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeatNow = vi.fn();
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      enqueueSystemEvent,
-      requestHeartbeatNow,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" })),
+function retryDelivery(now: () => number, failure: { error: string; rateLimitResetAt?: number }) {
+  return vi
+    .fn<CronServiceDeps["runIsolatedAgentJob"]>()
+    .mockResolvedValueOnce({ status: "error", ...failure })
+    .mockImplementation(async ({ job }) => {
+      const deliveryError = resolveStaleCronDeliveryError({
+        job,
+        runStartedAt: now(),
+        cfgWithAgentDefaults: {},
+      });
+      return { status: "ok", delivered: !deliveryError, deliveryError };
     });
+}
 
-    await cron.start();
-    const atMs = Date.parse("2025-12-13T00:00:02.000Z");
-    const job = await cron.add({
-      name: "one-shot hello",
-      enabled: true,
-      deleteAfterRun: false,
-      schedule: { kind: "at", at: new Date(atMs).toISOString() },
-      sessionTarget: "main",
-      wakeMode: "now",
-      payload: { kind: "systemEvent", text: "hello" },
-    });
-
-    expect(job.state.nextRunAtMs).toBe(atMs);
-
-    vi.setSystemTime(new Date("2025-12-13T00:00:02.000Z"));
-    await vi.runOnlyPendingTimersAsync();
-
-    const jobs = await cron.list({ includeDisabled: true });
-    const updated = jobs.find((j) => j.id === job.id);
-    expect(updated?.enabled).toBe(false);
-    expect(enqueueSystemEvent).toHaveBeenCalledWith("hello", {
-      agentId: undefined,
-    });
-    expect(requestHeartbeatNow).toHaveBeenCalled();
-
-    await cron.list({ includeDisabled: true });
-    cron.stop();
-    await store.cleanup();
-  });
-
-  it("runs a one-shot job and deletes it after success by default", async () => {
-    const store = await makeStorePath();
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeatNow = vi.fn();
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      enqueueSystemEvent,
-      requestHeartbeatNow,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" })),
-    });
-
-    await cron.start();
-    const atMs = Date.parse("2025-12-13T00:00:02.000Z");
-    const job = await cron.add({
-      name: "one-shot delete",
-      enabled: true,
-      schedule: { kind: "at", at: new Date(atMs).toISOString() },
-      sessionTarget: "main",
-      wakeMode: "now",
-      payload: { kind: "systemEvent", text: "hello" },
-    });
-
-    vi.setSystemTime(new Date("2025-12-13T00:00:02.000Z"));
-    await vi.runOnlyPendingTimersAsync();
-
-    const jobs = await cron.list({ includeDisabled: true });
-    expect(jobs.find((j) => j.id === job.id)).toBeUndefined();
-    expect(enqueueSystemEvent).toHaveBeenCalledWith("hello", {
-      agentId: undefined,
-    });
-    expect(requestHeartbeatNow).toHaveBeenCalled();
-
-    cron.stop();
-    await store.cleanup();
-  });
-
-  it("wakeMode now waits for heartbeat completion when available", async () => {
-    const store = await makeStorePath();
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeatNow = vi.fn();
-
-    let now = 0;
-    const nowMs = () => {
-      now += 10;
-      return now;
-    };
-
-    let resolveHeartbeat: ((res: HeartbeatRunResult) => void) | null = null;
-    const runHeartbeatOnce = vi.fn(
-      async () =>
-        await new Promise<HeartbeatRunResult>((resolve) => {
-          resolveHeartbeat = resolve;
-        }),
-    );
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      nowMs,
-      enqueueSystemEvent,
-      requestHeartbeatNow,
-      runHeartbeatOnce,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" })),
-    });
-
-    await cron.start();
-    const job = await cron.add({
-      name: "wakeMode now waits",
-      enabled: true,
-      schedule: { kind: "at", at: new Date(1).toISOString() },
-      sessionTarget: "main",
-      wakeMode: "now",
-      payload: { kind: "systemEvent", text: "hello" },
-    });
-
-    const runPromise = cron.run(job.id, "force");
-    for (let i = 0; i < 10; i++) {
-      if (runHeartbeatOnce.mock.calls.length > 0) {
-        break;
-      }
-      // Let the locked() chain progress.
-      await Promise.resolve();
+it.each([
+  [120_000, false],
+  [4 * 60 * 60_000, false],
+  [120_000, true],
+  [4 * 60 * 60_000, true],
+] as const)(
+  "measures automatic retry delivery from its deadline across restart (delay %s, interrupted %s)",
+  async (delayMs, interrupted) => {
+    let now = atMs;
+    const retryAt = atMs + 4 * 60 * 60_000;
+    const run = retryDelivery(() => now, { error: "429 rate limited", rateLimitResetAt: retryAt });
+    const entered = createDeferred();
+    const release = createDeferred();
+    if (interrupted) {
+      run.mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+        return { status: "skipped" };
+      });
     }
+    await using f = await fixture({ nowMs: () => now, runIsolatedAgentJob: run });
+    let abandoned: Promise<void> | undefined;
+    try {
+      const { job } = await f.run(isolatedJob({ deleteAfterRun: false }));
+      expect(f.cron.getJob(job.id)?.state.nextRunAtMs).toBe(retryAt);
+      if (interrupted) {
+        now = retryAt;
+        abandoned = f.tick(now);
+        await awaitGateBeforeSettlement(entered.promise, abandoned, "retry did not start");
+        await f.restart(undefined, true);
+        now += delayMs;
+      } else {
+        now = retryAt + delayMs;
+        await f.restart();
+        now += 60_000;
+        await f.restart();
+        expect(run).toHaveBeenCalledOnce();
+        now += 60_001;
+      }
+      await f.tick(now);
+      expect(f.history(job.id).map((entry) => entry.status)).toEqual(
+        interrupted ? ["ok", "error", "error"] : ["ok", "error"],
+      );
+      expect(f.history(job.id)[0]?.delivered).toBe(delayMs === 120_000);
+      expect(f.cron.getJob(job.id)?.enabled).toBe(false);
+      await f.restart();
+      await f.tick(++now);
+      expect(run).toHaveBeenCalledTimes(interrupted ? 3 : 2);
+    } finally {
+      release.resolve();
+      await abandoned;
+    }
+  },
+);
 
-    expect(runHeartbeatOnce).toHaveBeenCalledTimes(1);
-    expect(requestHeartbeatNow).not.toHaveBeenCalled();
-    expect(enqueueSystemEvent).toHaveBeenCalledWith("hello", {
-      agentId: undefined,
-    });
-    expect(job.state.runningAtMs).toBeTypeOf("number");
+it.each([120_000, 4 * 60 * 60_000])(
+  "measures re-enabled one-shot delivery from enable across restart (delay %s)",
+  async (delayMs) => {
+    let now = atMs;
+    const run = retryDelivery(() => now, { error: "command failed" });
+    await using f = await fixture({ nowMs: () => now, runIsolatedAgentJob: run });
+    const { job } = await f.run(isolatedJob({ deleteAfterRun: false }));
+    now += 4 * 60 * 60_000;
+    expect((await f.cron.update(job.id, { enabled: true })).state.nextRunAtMs).toBe(now);
+    now += delayMs;
+    await f.restart();
+    now += 120_000;
+    await f.tick(++now);
+    expect(f.history(job.id).map((entry) => entry.status)).toEqual(["ok", "error"]);
+    expect(f.history(job.id)[0]?.delivered).toBe(delayMs === 120_000);
+    expect(f.cron.getJob(job.id)?.enabled).toBe(false);
+  },
+);
 
-    resolveHeartbeat?.({ status: "ran", durationMs: 123 });
-    await runPromise;
+it.each(["scheduled", "manual", "paused manual", "manual enabled mid-run"] as const)(
+  "does not replay a stopped %s one-shot when enabled",
+  async (mode) => {
+    let now = atMs;
+    const held = createHeldCronRunner();
+    await using f = await fixture({ nowMs: () => now, runIsolatedAgentJob: held.runner });
+    const job = await f.cron.add(
+      isolatedJob({
+        enabled: mode === "scheduled" || mode === "manual",
+        deleteAfterRun: false,
+        delivery: { mode: "none" },
+      }),
+    );
+    now += 1_000;
+    const running = mode === "scheduled" ? f.tick(now) : f.cron.run(job.id, "force");
+    try {
+      await held.started;
+      if (mode === "manual enabled mid-run") {
+        await f.cron.update(job.id, { enabled: true });
+      }
+      now += 1_000;
+      await f.cron.update(job.id, { enabled: false });
+    } finally {
+      held.release.resolve({ status: "ok" });
+      await running;
+    }
+    expect(await f.finished).toMatchObject({ jobId: job.id, status: "error" });
+    expect(f.history(job.id).map((entry) => entry.status)).toEqual(["error"]);
+    expect((await f.cron.update(job.id, { enabled: true })).state.nextRunAtMs).toBeUndefined();
+  },
+);
 
-    expect(job.state.lastStatus).toBe("ok");
-    expect(job.state.lastDurationMs).toBeGreaterThan(0);
+it("does not replay a stopped retry on enable, even after an earlier failure", async () => {
+  let now = atMs;
+  const run = vi
+    .fn<CronServiceDeps["runIsolatedAgentJob"]>()
+    .mockResolvedValueOnce({ status: "error", error: "429 rate limited" })
+    .mockResolvedValue({ status: "error", errorClassification: { kind: "aborted" } });
+  await using f = await fixture({ nowMs: () => now, runIsolatedAgentJob: run });
+  const { job } = await f.run(isolatedJob({ delivery: { mode: "none" } }));
+  now = f.cron.getJob(job.id)!.state.nextRunAtMs!;
+  await f.tick(now);
+  expect(f.cron.getJob(job.id)?.enabled).toBe(false);
+  expect((await f.cron.update(job.id, { enabled: true })).state.nextRunAtMs).toBeUndefined();
+});
 
-    cron.stop();
-    await store.cleanup();
-  });
+it.each(["before pause", "while paused", "after deadline"] as const)(
+  "runs only the unconsumed retry after a manual success %s",
+  async (when) => {
+    let now = atMs;
+    const retry = now + 120_000;
+    const run = vi
+      .fn<CronServiceDeps["runIsolatedAgentJob"]>()
+      .mockResolvedValueOnce({
+        status: "error",
+        error: "429 rate limited",
+        rateLimitResetAt: retry,
+      })
+      .mockResolvedValue({ status: "ok" });
+    await using f = await fixture({ nowMs: () => now, runIsolatedAgentJob: run });
+    const { job } = await f.run(isolatedJob({ deleteAfterRun: false, delivery: { mode: "none" } }));
+    expect(f.cron.getJob(job.id)?.state.nextRunAtMs).toBe(retry);
+    now += 1_000;
+    if (when === "before pause") {
+      await f.cron.run(job.id, "force");
+    }
+    const paused = await f.cron.update(job.id, { enabled: false });
+    expect(paused.state.nextRunAtMs).toBeUndefined();
+    await f.restart();
+    if (when !== "before pause") {
+      now = when === "after deadline" ? retry + 1 : now;
+      await f.cron.run(job.id, "force");
+    }
+    expect(f.cron.getJob(job.id)?.state.lastRunStatus).toBe("ok");
+    const resumed = await f.cron.update(job.id, { enabled: true });
+    expect(resumed.state.nextRunAtMs).toBe(when === "after deadline" ? undefined : retry);
+    now = retry + 2;
+    await f.tick(now);
+    expect(run).toHaveBeenCalledTimes(when === "after deadline" ? 2 : 3);
+  },
+);
 
-  it("runs an isolated job and posts summary to main", async () => {
-    const store = await makeStorePath();
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeatNow = vi.fn();
-    const runIsolatedAgentJob = vi.fn(async () => ({
+it.each([
+  ["default delivery failure", undefined, false, undefined, "failed"],
+  ["best-effort delivery failure", true, false, undefined, "succeeded"],
+  ["unknown delivery", undefined, true, undefined, "unknown"],
+  ["silent suppression", false, false, "silent", "succeeded"],
+] as const)(
+  "cleans up %s once across restart",
+  async (_name, bestEffort, unknown, reason, completion) => {
+    const run = vi.fn(async () => ({
       status: "ok" as const,
-      summary: "done",
+      summary: "payload completed",
+      delivered: unknown ? undefined : false,
+      deliveryError: unknown || reason ? undefined : "delivery rejected",
+      deliverySuppressionReason: reason,
     }));
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      enqueueSystemEvent,
-      requestHeartbeatNow,
-      runIsolatedAgentJob,
+    await using f = await fixture({ runIsolatedAgentJob: run });
+    const { job, event } = await f.run(isolatedJob({ delivery: { mode: "announce", bestEffort } }));
+    expect(event).toMatchObject({
+      status: "ok",
+      completionStatus: completion,
+      deliveryStatus: unknown ? "unknown" : "not-delivered",
+      nextRunAtMs: undefined,
+      ...(reason ? { deliverySuppressionReason: reason } : {}),
     });
-
-    await cron.start();
-    const atMs = Date.parse("2025-12-13T00:00:01.000Z");
-    await cron.add({
-      enabled: true,
-      name: "weekly",
-      schedule: { kind: "at", at: new Date(atMs).toISOString() },
-      sessionTarget: "isolated",
-      wakeMode: "now",
-      payload: { kind: "agentTurn", message: "do it" },
-      delivery: { mode: "announce" },
-    });
-
-    vi.setSystemTime(new Date("2025-12-13T00:00:01.000Z"));
-    await vi.runOnlyPendingTimersAsync();
-
-    await cron.list({ includeDisabled: true });
-    expect(runIsolatedAgentJob).toHaveBeenCalledTimes(1);
-    expect(enqueueSystemEvent).toHaveBeenCalledWith("Cron: done", {
-      agentId: undefined,
-    });
-    expect(requestHeartbeatNow).toHaveBeenCalled();
-    cron.stop();
-    await store.cleanup();
-  });
-
-  it("migrates legacy payload.provider to payload.channel on load", async () => {
-    const store = await makeStorePath();
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeatNow = vi.fn();
-
-    const rawJob = {
-      id: "legacy-1",
-      name: "legacy",
-      enabled: true,
-      createdAtMs: Date.now(),
-      updatedAtMs: Date.now(),
-      schedule: { kind: "cron", expr: "* * * * *" },
-      sessionTarget: "isolated",
-      wakeMode: "now",
-      payload: {
-        kind: "agentTurn",
-        message: "hi",
-        deliver: true,
-        provider: " TeLeGrAm ",
-        to: "7200373102",
-      },
-      state: {},
+    const expectRetained = () => {
+      const retained = f.cron.getJob(job.id);
+      if (completion === "succeeded") {
+        expect(retained).toBeUndefined();
+      } else {
+        expect(retained).toMatchObject({
+          enabled: false,
+          state: { lastRunStatus: "ok", consecutiveErrors: 0 },
+        });
+      }
+      expect(retained?.state.nextRunAtMs).toBeUndefined();
     };
+    expectRetained();
+    await f.restart();
+    await f.tick(atMs + 60_000);
+    expectRetained();
+    expect(run).toHaveBeenCalledOnce();
+    expect(f.deps.enqueueSystemEvent).not.toHaveBeenCalled();
+    if (completion !== "succeeded") {
+      await f.cron.update(job.id, { enabled: true });
+      await f.tick(atMs + 60_001);
+      expect(f.history(job.id)).toHaveLength(completion === "failed" ? 2 : 1);
+    }
+  },
+);
 
-    await fs.mkdir(path.dirname(store.storePath), { recursive: true });
-    await fs.writeFile(
-      store.storePath,
-      JSON.stringify({ version: 1, jobs: [rawJob] }, null, 2),
-      "utf-8",
-    );
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      enqueueSystemEvent,
-      requestHeartbeatNow,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" })),
+it.each([
+  ["legacy session", { sessionKey: "agent:ops:telegram:direct:123:thread:123:456" }],
+  ["owner session", { owner: { sessionKey: "agent:ops:telegram:direct:123:thread:123:456" } }],
+] as const)(
+  "records a refused main-session event for the %s without enqueuing a replay",
+  async (_name, origin) => {
+    await using f = await fixture({
+      runSessionEvent: async () => ({
+        status: "error",
+        error: "session admission refused",
+        executionStarted: false,
+      }),
     });
-
-    await cron.start();
-    const jobs = await cron.list({ includeDisabled: true });
-    const job = jobs.find((j) => j.id === rawJob.id);
-    // Legacy delivery fields are migrated to the top-level delivery object
-    const delivery = job?.delivery as unknown as Record<string, unknown>;
-    expect(delivery?.channel).toBe("telegram");
-    const payload = job?.payload as unknown as Record<string, unknown>;
-    expect("provider" in payload).toBe(false);
-    expect("channel" in payload).toBe(false);
-
-    cron.stop();
-    await store.cleanup();
-  });
-
-  it("canonicalizes payload.channel casing on load", async () => {
-    const store = await makeStorePath();
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeatNow = vi.fn();
-
-    const rawJob = {
-      id: "legacy-2",
-      name: "legacy",
-      enabled: true,
-      createdAtMs: Date.now(),
-      updatedAtMs: Date.now(),
-      schedule: { kind: "cron", expr: "* * * * *" },
-      sessionTarget: "isolated",
-      wakeMode: "now",
-      payload: {
-        kind: "agentTurn",
-        message: "hi",
-        deliver: true,
-        channel: "Telegram",
-        to: "7200373102",
-      },
-      state: {},
-    };
-
-    await fs.mkdir(path.dirname(store.storePath), { recursive: true });
-    await fs.writeFile(
-      store.storePath,
-      JSON.stringify({ version: 1, jobs: [rawJob] }, null, 2),
-      "utf-8",
+    const job = await f.cron.add(
+      mainJob({
+        ...origin,
+        failureAlert: false,
+        schedule: { kind: "at", at: new Date(1).toISOString() },
+      }),
     );
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      enqueueSystemEvent,
-      requestHeartbeatNow,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" })),
+    await f.cron.run(job.id, "force");
+    expect(f.deps.enqueueSystemEvent).not.toHaveBeenCalled();
+    expect(f.deps.enqueueSessionEvent).not.toHaveBeenCalled();
+    expect(f.cron.getJob(job.id)?.state).toMatchObject({
+      lastRunStatus: "error",
+      lastError: "session admission refused",
     });
+    expect(f.cron.getJob(job.id)?.state.autoDisabled).toBeUndefined();
+    expect(f.history(job.id)).toMatchObject([{ status: "error", completionStatus: "failed" }]);
+  },
+);
 
-    await cron.start();
-    const jobs = await cron.list({ includeDisabled: true });
-    const job = jobs.find((j) => j.id === rawJob.id);
-    // Legacy delivery fields are migrated to the top-level delivery object
-    const delivery = job?.delivery as unknown as Record<string, unknown>;
-    expect(delivery?.channel).toBe("telegram");
-
-    cron.stop();
-    await store.cleanup();
+it("consumes a scratch-empty one-shot without replaying it after restart", async () => {
+  let now = atMs;
+  await using f = await fixture({ nowMs: () => now });
+  const job = await f.cron.add(
+    mainJob({
+      deleteAfterRun: false,
+      payload: { kind: "agentTurn", message: "Check the scratch", skipIfScratchEmpty: true },
+    }),
+  );
+  await f.cron.writeScratch(job.id, { content: "" });
+  await f.cron.run(job.id, "due");
+  expect(f.cron.getJob(job.id)).toMatchObject({
+    enabled: false,
+    state: {
+      lastStatus: "ok",
+      lastError: undefined,
+      consecutiveSkipped: 0,
+      nextRunAtMs: undefined,
+    },
   });
+  now += 90_000;
+  await f.restart(createTestGatewayScheduler());
+  await f.cron.writeScratch(job.id, { content: "Check the newly populated scratch" });
+  await f.tick(now);
+  expect(f.deps.runSessionEvent).not.toHaveBeenCalled();
+  expect(f.deps.enqueueSystemEvent).not.toHaveBeenCalled();
+  expect(f.history(job.id)).toMatchObject([
+    {
+      status: "ok",
+      completionStatus: "succeeded",
+      summary: "Automation scratch is explicitly empty",
+    },
+  ]);
+});
 
-  it("posts last output to main even when isolated job errors", async () => {
-    const store = await makeStorePath();
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeatNow = vi.fn();
-    const runIsolatedAgentJob = vi.fn(async () => ({
+it.each([false, true])(
+  "retries lifecycle claim conflicts only before execution starts (started=%s)",
+  async (executionStarted) => {
+    const run = vi.fn(async () => ({
       status: "error" as const,
       summary: "last output",
-      error: "boom",
+      executionStarted,
+      errorClassification: { kind: "session-conflict" as const },
+      error: "Synthetic admission conflict",
     }));
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      enqueueSystemEvent,
-      requestHeartbeatNow,
-      runIsolatedAgentJob,
-    });
-
-    await cron.start();
-    const atMs = Date.parse("2025-12-13T00:00:01.000Z");
-    await cron.add({
-      name: "isolated error test",
-      enabled: true,
-      schedule: { kind: "at", at: new Date(atMs).toISOString() },
-      sessionTarget: "isolated",
-      wakeMode: "now",
-      payload: { kind: "agentTurn", message: "do it" },
-      delivery: { mode: "announce" },
-    });
-
-    vi.setSystemTime(new Date("2025-12-13T00:00:01.000Z"));
-    await vi.runOnlyPendingTimersAsync();
-    await cron.list({ includeDisabled: true });
-
-    expect(enqueueSystemEvent).toHaveBeenCalledWith("Cron (error): last output", {
-      agentId: undefined,
-    });
-    expect(requestHeartbeatNow).toHaveBeenCalled();
-    cron.stop();
-    await store.cleanup();
-  });
-
-  it("rejects unsupported session/payload combinations", async () => {
-    const store = await makeStorePath();
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      enqueueSystemEvent: vi.fn(),
-      requestHeartbeatNow: vi.fn(),
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" })),
-    });
-
-    await cron.start();
-
-    await expect(
-      cron.add({
-        name: "bad combo (main/agentTurn)",
-        enabled: true,
-        schedule: { kind: "every", everyMs: 1000 },
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "agentTurn", message: "nope" },
-      }),
-    ).rejects.toThrow(/main cron jobs require/);
-
-    await expect(
-      cron.add({
-        name: "bad combo (isolated/systemEvent)",
-        enabled: true,
-        schedule: { kind: "every", everyMs: 1000 },
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "systemEvent", text: "nope" },
-      }),
-    ).rejects.toThrow(/isolated cron jobs require/);
-
-    cron.stop();
-    await store.cleanup();
-  });
-
-  it("skips invalid main jobs with agentTurn payloads from disk", async () => {
-    const store = await makeStorePath();
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeatNow = vi.fn();
-
-    const atMs = Date.parse("2025-12-13T00:00:01.000Z");
-    await fs.mkdir(path.dirname(store.storePath), { recursive: true });
-    await fs.writeFile(
-      store.storePath,
-      JSON.stringify({
-        version: 1,
-        jobs: [
-          {
-            id: "job-1",
-            enabled: true,
-            createdAtMs: Date.parse("2025-12-13T00:00:00.000Z"),
-            updatedAtMs: Date.parse("2025-12-13T00:00:00.000Z"),
-            schedule: { kind: "at", at: new Date(atMs).toISOString() },
-            sessionTarget: "main",
-            wakeMode: "now",
-            payload: { kind: "agentTurn", message: "bad" },
-            state: {},
-          },
-        ],
-      }),
-    );
-
-    const cron = new CronService({
-      storePath: store.storePath,
-      cronEnabled: true,
-      log: noopLogger,
-      enqueueSystemEvent,
-      requestHeartbeatNow,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" })),
-    });
-
-    await cron.start();
-
-    vi.setSystemTime(new Date("2025-12-13T00:00:01.000Z"));
-    await vi.runOnlyPendingTimersAsync();
-
-    expect(enqueueSystemEvent).not.toHaveBeenCalled();
-    expect(requestHeartbeatNow).not.toHaveBeenCalled();
-
-    const jobs = await cron.list({ includeDisabled: true });
-    expect(jobs[0]?.state.lastStatus).toBe("skipped");
-    expect(jobs[0]?.state.lastError).toMatch(/main job requires/i);
-
-    cron.stop();
-    await store.cleanup();
-  });
-});
+    await using f = await fixture({ runIsolatedAgentJob: run });
+    const { job, event } = await f.run(isolatedJob());
+    expect(event).toMatchObject({ jobId: job.id, status: "error" });
+    const stored = f.cron.getJob(job.id);
+    expect(stored).toMatchObject({ enabled: !executionStarted, state: { consecutiveErrors: 1 } });
+    if (executionStarted) {
+      expect(stored?.state.autoDisabled).toBeUndefined();
+      expect(stored?.state.nextRunAtMs).toBeUndefined();
+      expect(f.deps.enqueueSessionEvent).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining('Automation "one-shot" failed'),
+        expect.objectContaining({ contextKey: `cron:${job.id}:failure-alert` }),
+      );
+    } else {
+      expect(stored?.state.nextRunAtMs).toBeTypeOf("number");
+      expect(f.deps.enqueueSystemEvent).not.toHaveBeenCalled();
+    }
+    expect(run).toHaveBeenCalledOnce();
+  },
+);
